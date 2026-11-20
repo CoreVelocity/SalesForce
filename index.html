@@ -1303,6 +1303,8 @@ a.mfact:hover b{text-decoration:underline}
 .qhead{display:flex;gap:var(--sp-4);align-items:flex-start;flex-wrap:wrap}
 .qtotal{font-size:1.6rem;font-weight:650;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
 .qacts{display:flex;gap:var(--sp-2);flex-wrap:wrap;align-items:center}
+.brow{display:flex;gap:var(--sp-2);align-items:center;flex-wrap:wrap;padding:8px 0;border-top:1px solid var(--line)}
+.brow .sub{line-height:1.5}
 .qlines{display:flex;flex-direction:column;border:1px solid var(--line);border-radius:var(--r-md);overflow:hidden}
 .qline{display:flex;align-items:center;gap:var(--sp-3);padding:var(--sp-2) var(--sp-3);border-bottom:1px solid var(--line);font-size:.9rem}
 .qline:last-child{border-bottom:0}
@@ -2337,7 +2339,7 @@ body.infoprint nav.side,body.infoprint header.top,body.infoprint .infobar{displa
 
 /* Bump VERSION on every build. It shows on the sign-in card, in the sidebar
    and in Settings, so a rep on a stale cached copy is obvious at a glance. */
-const VERSION = '1.90.0';
+const VERSION = '1.91.0';
 const RELEASED = '2026-10-03';
 
 const CFG = {
@@ -3983,7 +3985,8 @@ function packStamps(rec, full) {
    at the same time, so the lists are unioned instead. */
 const LIST_UNION = { leads: ['updates'], deals: ['updates'], quotes: ['updates'] };
 /* Lists whose entries are rows with a key that people edit in place. */
-const ROW_MERGE = { deals: ['plan', 'qualOrg', 'qualProc', 'qualGates'] };
+const ROW_MERGE = { deals: ['plan', 'qualOrg', 'qualProc', 'qualGates'],
+                    quotes: ['docs', 'payments'] };
 /* Fields where the earlier value is the true one, whoever wrote it last. */
 const EARLIEST = { leads: ['createdAt', 'handoverDue', 'mailedAt', 'assignedAt'] };
 function unionEntries(a, b) {
@@ -19858,6 +19861,565 @@ async function quotePushToDeal(q, opt) {
    It writes nothing back, and a quote already here is left alone, so it
    can be run twice without making a mess.
    ================================================================ */
+/* ================================================================
+   BILLING DOCUMENTS — PROFORMA INVOICE, TAX INVOICE, RECEIPT
+
+   The old sales tracker could turn an approved quote into a TAX INVOICE
+   and a payment into a RECEIPT. Both are back here, and a PROFORMA
+   INVOICE joins them — the document a customer actually asks for when
+   they need to raise an LPO or get a transfer released.
+
+   The three are not interchangeable and the tool does not pretend they
+   are. A proforma is a request for payment before supply: it carries no
+   TRN and says in as many words that it is not a tax invoice. A tax
+   invoice is an FTA document — it carries the TRN, it is dated, and from
+   its date the VAT on it is owed whether or not the customer ever pays.
+   That is why it is raised by one named person and nobody else, exactly
+   as the old tool had it.
+
+   NUMBERING, AND WHY THERE IS NO COUNTER.
+
+   The old tool kept the next invoice number in localStorage. That worked
+   because one person on one laptop raised every invoice. Here eight people
+   share a folder, and a counter in the settings document would be the
+   worst possible place to keep it: plain settings are written whole and
+   the newest write wins, so two reps issuing on the same morning would
+   quietly overwrite each other's counter and reuse a number.
+
+   So there is no counter. The next number is read off the documents that
+   exist — every issued document lives on its quote, and quotes merge row
+   by row — plus a one-time floor for the series the old tool left behind.
+   That is self-correcting: whatever anyone issued, anywhere, the next one
+   is above it. A number is taken only after a fresh read of the folder,
+   and if two are ever issued in the same breath the clash is shown rather
+   than silently renumbered, because renumbering an invoice a customer is
+   already holding is worse than telling somebody to fix it.
+   ================================================================ */
+const BILL_KINDS = {
+  proforma: { label: 'Proforma Invoice', title: 'PROFORMA INVOICE', short: 'Proforma',
+              prefix: 'PI-', file: 'Proforma Invoice', icon: 'clip' },
+  invoice:  { label: 'Tax Invoice',      title: 'TAX INVOICE',      short: 'Tax invoice',
+              prefix: '',    file: 'TAX INVOICE',      icon: 'doc' },
+  receipt:  { label: 'Receipt',          title: 'RECEIPT',          short: 'Receipt',
+              prefix: 'RCT-', file: 'Receipt',         icon: 'check' }
+};
+const billSeries = () => Object.assign(
+  { proforma: { prefix: 'PI-', last: 0 }, invoice: { prefix: '', last: 1125 }, receipt: { prefix: 'RCT-', last: 0 } },
+  (DB.config || {}).billSeries || {});
+
+/* ---------------------------------------------------- the rows */
+const billDocs = q => Array.isArray(q && q.docs) ? q.docs : [];
+const billPays = q => Array.isArray(q && q.payments) ? q.payments : [];
+const billDocsOf = (q, kind) => billDocs(q).filter(d => d.kind === kind);
+const billHas = (q, kind) => billDocsOf(q, kind).length > 0;
+const billLatest = (q, kind) => billDocsOf(q, kind).slice().sort((a, b) => (b.no || 0) - (a.no || 0))[0] || null;
+const billRef = d => d ? String((d.prefix == null ? (BILL_KINDS[d.kind] || {}).prefix : d.prefix) || '') +
+  String(d.no || 0).padStart(4, '0') : '';
+
+/* Every document ever issued, across every quote — the basis for both the
+   next number and the clash check. */
+function billAllDocs() {
+  const out = [];
+  (live('quotes') || []).forEach(q => billDocs(q).forEach(d => out.push({ q, d })));
+  return out;
+}
+function billNextNo(kind) {
+  const floor = Number((billSeries()[kind] || {}).last) || 0;
+  let top = floor;
+  billAllDocs().forEach(({ d }) => { if (d.kind === kind && Number(d.no) > top) top = Number(d.no); });
+  return top + 1;
+}
+/* Two documents of one kind sharing a number. It can only happen if two
+   people issued while one of them was offline, and it is rare — but it is
+   the one failure here that reaches a customer, so it is never hidden. */
+function billClashes() {
+  const seen = {}, bad = [];
+  billAllDocs().forEach(({ q, d }) => {
+    const k = d.kind + ':' + d.no;
+    if (seen[k]) { if (!bad.some(b => b.key === k)) bad.push({ key: k, kind: d.kind, no: d.no, quotes: [seen[k], q] }); }
+    else seen[k] = q;
+  });
+  return bad;
+}
+
+/* ---------------------------------------------------- who may issue what
+   A proforma is a rep's own document: it is how a deal stops waiting on
+   one person to be at a desk. A tax invoice carries the company's TRN, so
+   it stays with whoever signs off quotes — the same single named person
+   the approval flow already trusts, not a role anybody can be given. */
+const billCanProforma = q => !isReadOnly() &&
+  (isAdmin() || canApproveQuotes() || String(q.ownerId) === currentOwnerId());
+const billCanInvoice  = () => !isReadOnly() && canApproveQuotes();
+const billCanIssue = (q, kind) => kind === 'invoice' ? billCanInvoice() : billCanProforma(q);
+/* All three describe a price. A price nobody approved is not one to put on
+   company letterhead, so they ride the same gate the quote PDF does. */
+const billPriceReady = q => quotePrintAllowed(q);
+
+/* ---------------------------------------------------- money on the quote */
+const billPaid = q => q2(billPays(q).reduce((a, p) => a + (Number(p.amount) || 0), 0));
+const billDue  = q => q2(Math.max(0, (Number(q.total) || 0) - billPaid(q)));
+
+/* ================================================================
+   THE DOCUMENT
+   One renderer, three headings. Everything the three share — the
+   letterhead, who it is for, the lines, the totals, the bank — is written
+   once; what differs is what the law requires of each.
+   ================================================================ */
+function billDocHTML(q, doc) {
+  const K = BILL_KINDS[doc.kind] || BILL_KINDS.proforma;
+  const M = n => qMoney(n, q);
+  const S = quoteSeller();
+  const B = Object.assign({}, quoteBank(), q.bank || {});
+  const co = q.companyId ? getCo(q.companyId) : null;
+  const coName = (co && co.name) || q.companyName || '';
+  const isTax = doc.kind === 'invoice';
+  const isRcpt = doc.kind === 'receipt';
+  /* The receipt block below is built whatever the kind is — a template
+     string evaluates eagerly — so this is an object, never null. */
+  const pay = (isRcpt && billPays(q).find(p => p.key === doc.paymentKey)) || {};
+
+  const partyBlock =
+    `<h5>${esc(coName || q.buyer.name || '—')}</h5>` +
+    (coName && q.buyer.name ? `<div><strong>${esc(q.buyer.name)}</strong></div>` : '') +
+    (q.buyer.address ? `<div class="qp-muted">${esc(q.buyer.address)}</div>` : '') +
+    (q.buyer.email ? `<div class="qp-muted">${esc(q.buyer.email)}</div>` : '') +
+    (q.buyer.phone ? `<div class="qp-muted">${esc(q.buyer.phone)}</div>` : '') +
+    (q.buyer.vat ? `<div class="qp-muted">VAT ID: ${esc(q.buyer.vat)}</div>` : '') +
+    `<div class="qp-muted">${esc(q.destination || 'United Arab Emirates')}</div>`;
+
+  const sellerBlock =
+    `<h5>${esc(S.name)}</h5>` +
+    /* The TRN appears on a tax invoice because the FTA requires it there.
+       It is left off a proforma on purpose: a document carrying the TRN
+       and the word INVOICE is a tax invoice however it is titled. */
+    (isTax ? `<div class="qp-muted"><strong>TRN: ${esc(S.vat)}</strong></div>` : '') +
+    S.addrLines.map(l => `<div class="qp-muted">${esc(l)}</div>`).join('') +
+    `<div class="qp-muted">${esc(q.sender.email || 'info@core-velocity.com')}</div>` +
+    /* '+971' is the placeholder a new person starts with, not a number. */
+    (String(q.sender.phone || '').replace(/\D/g, '').length > 6
+      ? `<div class="qp-muted">${esc(q.sender.phone)}</div>` : '');
+
+  const metaRows = [
+    [K.short + ' no.', billRef(doc)],
+    [isRcpt ? 'Receipt date' : (isTax ? 'Invoice date' : 'Issued'), qDate(doc.date)],
+    isRcpt ? null : [isTax ? 'Due date' : 'Valid until', qDate(doc.dueDate)],
+    isTax ? ['Terms', doc.terms || 'Due on receipt'] : null,
+    ['Our reference', q.ref || ''],
+    /* The deal's name is never printed. It is what WE call the opportunity,
+       and reps put things in it that are not for a buyer to read. */
+    q.buyer.po ? ['Your LPO', q.buyer.po] : null
+  ].filter(Boolean);
+  const metaBlock = `<div class="qp-bank-grid">` + metaRows.map(([k, v]) =>
+    `<div class="qp-pt"><span class="qp-muted">${esc(k)}:</span> <strong>${esc(v)}</strong></div>`).join('') + `</div>`;
+
+  /* ---- the lines. A receipt is not a list of goods, it is one payment,
+          so it shows that instead of the whole order again. ---- */
+  const taxLabel = (q.vatRate || 0) > 0 ? `Standard ${q.vatRate}%` : 'Zero rated';
+  const itemRow = (it, i) => `<div style="display:flex;border-bottom:1px solid #eef2f7;page-break-inside:avoid;break-inside:avoid">` +
+    `<div style="width:5%;padding:9px 6px;font-size:11px;color:#64748b">${i + 1}</div>` +
+    `<div style="width:${isTax ? 45 : 49}%;padding:9px 10px;font-size:12px;overflow-wrap:anywhere"><div class="qp-item-sku">${esc(it.sku || '')}</div>${esc(it.desc || '')}</div>` +
+    `<div style="width:8%;padding:9px 6px;font-size:12px;text-align:right">${esc(String(it.qty || 0))}</div>` +
+    `<div style="width:17%;padding:9px 10px;font-size:12px;text-align:right">${M(it.unitPrice || 0)}</div>` +
+    `<div style="width:${isTax ? 15 : 21}%;padding:9px 10px;font-size:12px;text-align:right">${M((it.qty || 0) * (it.unitPrice || 0))}</div>` +
+    (isTax ? `<div style="width:10%;padding:9px 6px;font-size:9.5px;text-align:right;color:#64748b">${esc(taxLabel)}</div>` : '') +
+  `</div>`;
+  const itemsBlock = `<div style="border:1px solid #e2e8f0;border-radius:4px;overflow:hidden">` +
+    `<div style="display:flex;background:#dbeafe;color:#1e3a8a;font-size:10px;font-weight:800;letter-spacing:.3px">` +
+      `<div style="width:5%;padding:8px 6px">#</div>` +
+      `<div style="width:${isTax ? 45 : 49}%;padding:8px 10px">PRODUCTS &amp; SERVICES</div>` +
+      `<div style="width:8%;padding:8px 6px;text-align:right">QTY</div>` +
+      `<div style="width:17%;padding:8px 10px;text-align:right">UNIT PRICE</div>` +
+      `<div style="width:${isTax ? 15 : 21}%;padding:8px 10px;text-align:right">AMOUNT</div>` +
+      (isTax ? `<div style="width:10%;padding:8px 6px;text-align:right">TAX</div>` : '') +
+    `</div>` +
+    ((q.items || []).length ? (q.items || []).map(itemRow).join('')
+      : `<div style="padding:9px 10px;color:#94a3b8;font-size:12px">No line items</div>`) +
+  `</div>`;
+
+  const receiptBlock = `<div style="border:1px solid #e2e8f0;border-radius:4px;overflow:hidden">` +
+    `<div style="display:flex;background:#dbeafe;color:#1e3a8a;font-size:10px;font-weight:800;letter-spacing:.3px">` +
+      `<div style="width:58%;padding:8px 10px">RECEIVED FOR</div>` +
+      `<div style="width:42%;padding:8px 10px;text-align:right">AMOUNT</div></div>` +
+    `<div style="display:flex;border-bottom:1px solid #eef2f7">` +
+      `<div style="width:58%;padding:10px"><div class="qp-item-sku">${esc(q.name || '')}</div>` +
+        `<div style="font-size:11.5px;color:#475569">${esc(pay.method || 'Bank transfer')}` +
+        (pay.reference ? ` · ref ${esc(pay.reference)}` : '') + `</div></div>` +
+      `<div style="width:42%;padding:10px;text-align:right;font-size:15px;font-weight:800">${M(pay.amount || 0)}</div>` +
+    `</div></div>`;
+
+  const taxable = q2(Math.max(0, (q.subtotal || 0) - (q.discount || 0)));
+  const sumRow = (k, v, cls) => `<div class="qp-srow${cls ? ' ' + cls : ''}"><span>${esc(k)}</span><span>${v}</span></div>`;
+  const totals = isRcpt
+    ? `<div class="qp-summary">` +
+        sumRow('Order total', M(q.total)) +
+        sumRow('Received to date', M(billPaid(q))) +
+        sumRow('Balance outstanding', M(billDue(q)), 'qp-sgrand') +
+      `</div>`
+    : `<div class="qp-summary">` +
+        sumRow('Subtotal', M(q.subtotal)) +
+        ((q.discount || 0) > 0 ? sumRow('Discount', '-' + M(q.discount)) : '') +
+        ((q.vatRate || 0) > 0 ? sumRow(`VAT @ ${q.vatRate}% on ${M(taxable)}`, M(q.vatAmount))
+                              : sumRow('VAT', 'Zero rated')) +
+        sumRow(isTax ? 'Total due' : 'Amount payable', M(q.total), 'qp-sgrand') +
+        (billPaid(q) > 0 ? sumRow('Less received', '-' + M(billPaid(q))) : '') +
+        (billPaid(q) > 0 ? sumRow('Balance', M(billDue(q)), 'qp-sgrand') : '') +
+      `</div>`;
+
+  const schedule = (q.schedule || []).length > 1 && !isRcpt
+    ? `<div class="qp-section-h">Payment schedule</div><div class="qp-bank-grid">` +
+      (q.schedule || []).map(s => `<div class="qp-pt">${esc(String(s.pct || 0))}% — ${esc(s.when || '')} · <strong>${M((q.total || 0) * (Number(s.pct) || 0) / 100)}</strong></div>`).join('') +
+      `</div>` : '';
+
+  /* Bank details on a receipt invite a customer to pay what they just paid. */
+  const bank = (q.payBank !== false && !isRcpt)
+    ? `<div class="qp-section-h">Bank details</div><div class="qp-bank-grid">` +
+      `<div class="qp-pt">Account name: <strong>${esc(B.customer)}</strong></div>` +
+      `<div class="qp-pt">Bank: ${esc(B.bank)}</div>` +
+      `<div class="qp-pt">Account no.: ${esc(B.account)}</div>` +
+      `<div class="qp-pt">IBAN: <strong>${esc(B.iban)}</strong></div>` +
+      `<div class="qp-pt">Currency: ${esc(B.currency || (q.international ? 'USD' : 'AED'))}</div>` +
+      `<div class="qp-pt">Dubai, United Arab Emirates</div></div>` : '';
+
+  /* The sentence that keeps a proforma a proforma. */
+  const standing = doc.kind === 'proforma'
+    ? `<div class="qp-accept"><strong>This is a proforma invoice.</strong> It is issued to confirm pricing and to allow payment or a purchase order to be raised. It is not a tax invoice and is not a demand for payment of tax. A tax invoice will be issued on supply of the goods or services shown above.</div>`
+    : isTax
+      ? `<div class="qp-accept">This tax invoice is issued under the UAE Federal Decree-Law No. 8 of 2017 on Value Added Tax. Payment is due by ${esc(qDate(doc.dueDate))} — ${esc(doc.payTerms || '100% on invoice')}. Please quote invoice ${esc(billRef(doc))} with your transfer.</div>`
+      : `<div class="qp-accept">Received with thanks. ${billDue(q) > 0 ? 'A balance of ' + M(billDue(q)) + ' remains outstanding on this order.' : 'This order is now paid in full.'}</div>`;
+
+  return `<div class="qp-runhead"><img class="qp-logo-img" src="${QUOTE_LOGO_URI}" style="margin:0">` +
+      `<div class="qp-runhead-meta">${esc(K.title)} ${esc(billRef(doc))}</div></div>` +
+    `<div class="qp-title">${esc(K.title)}</div>` +
+    `<div class="qp-cols"><div class="qp-col">` +
+      `<div class="qp-section-h">${isRcpt ? 'Received from' : 'Bill to'}</div>${partyBlock}` +
+      (isTax ? `<div class="qp-section-h" style="margin-top:14px">Ship to</div>${partyBlock}` : '') +
+    `</div><div class="qp-col">` +
+      `<div class="qp-section-h">From</div>${sellerBlock}` +
+      `<div class="qp-section-h" style="margin-top:14px">Details</div>${metaBlock}` +
+    `</div></div>` +
+    (isRcpt ? receiptBlock : itemsBlock) +
+    `<div class="qp-cols" style="margin-top:18px"><div class="qp-col">${bank}${schedule}</div>` +
+      `<div class="qp-col">${totals}</div></div>` +
+    standing +
+    (doc.notes ? `<div class="qp-section-h">Notes</div><div class="qp-bank-grid"><div class="qp-pt">${esc(doc.notes)}</div></div>` : '') +
+    `<div class="qp-runfoot">${esc(S.name)}${isTax ? ' · TRN ' + esc(S.vat) : ''} · ${S.addrLines.map(esc).join(', ')} · Issued by ${esc(doc.byName || doc.by || '')}</div>`;
+}
+
+const billFileName = (q, doc) => ((BILL_KINDS[doc.kind] || {}).file || 'Document') + ' ' + billRef(doc) +
+  ' - ' + String(q.name || 'Quote').replace(/[\\/:*?"<>|]+/g, '-').trim() + '.pdf';
+
+function billDocHost(q, doc) {
+  const stage = el('div', { class: 'qp-stage' });
+  const host = el('div', { class: 'qp-doc' });
+  host.style.width = '794px';
+  host.style.background = '#ffffff';
+  host.innerHTML = billDocHTML(q, doc);
+  stage.appendChild(host);
+  document.body.appendChild(stage);
+  return { stage, host };
+}
+async function billPdfBlob(q, doc) {
+  const lib = await quotePdfLib();
+  const { stage, host } = billDocHost(q, doc);
+  try {
+    try { await Promise.all([...host.querySelectorAll('img')].map(i =>
+      i.complete ? null : new Promise(r => { i.onload = i.onerror = r; }))); } catch (e) {}
+    const blob = await lib().set(Object.assign({ filename: billFileName(q, doc) }, QUOTE_PDF_OPTS))
+      .from(host).outputPdf('blob');
+    if (!blob || blob.size < 12000) throw new Error('the renderer produced an empty page');
+    return blob;
+  } finally { stage.remove(); }
+}
+async function billDownload(q, doc) {
+  toast('Building the ' + (BILL_KINDS[doc.kind] || {}).short + '…');
+  try {
+    const blob = await billPdfBlob(q, doc);
+    const a = el('a', { href: URL.createObjectURL(blob), download: billFileName(q, doc) });
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 20000);
+    toast('Downloaded', 'ok');
+  } catch (e) {
+    const { stage } = billDocHost(q, doc);
+    stage.classList.add('qp-printing');
+    document.body.classList.add('qp-printmode');
+    const title = document.title; document.title = billFileName(q, doc).replace(/\.pdf$/, '');
+    setTimeout(() => { window.print(); document.title = title;
+      document.body.classList.remove('qp-printmode'); stage.remove(); }, 150);
+    toast('Could not build a PDF here (' + String(e.message || e).slice(0, 60) + ') — printing it instead', 'warn');
+  }
+}
+
+/* ================================================================
+   ISSUING ONE
+   The number is taken last, after the folder has been read again, and
+   the quote is written straight away — so the gap between "this number
+   is free" and "this number is used" is as short as it can be made.
+   ================================================================ */
+async function billIssue(q, kind, fields) {
+  if (!BILL_KINDS[kind]) return null;
+  if (!billCanIssue(q, kind)) { toast(kind === 'invoice'
+    ? 'A tax invoice can only be raised by ' + quoteApprover() : 'This is not your quote', 'err'); return null; }
+  if (kind !== 'receipt' && !billPriceReady(q)) { toast(quoteChangedSinceApproval(q)
+    ? 'The pricing changed since it was approved — submit it again first'
+    : 'The quote has to be approved first', 'err'); return null; }
+  /* Read the folder before taking a number, so the number is above
+     everything anyone else has issued — the same reason a handover syncs
+     before it decides whose lead it is. */
+  if (SYNC.mode === 'onedrive') { try { await syncNow({ fresh: true }); } catch (e) {} }
+  const fresh = getQuote(q.id) || q;
+  const me = DB.owners.find(o => o.id === currentOwnerId()) || {};
+  const doc = Object.assign({
+    key: uid('D'), kind: kind, no: billNextNo(kind), prefix: (billSeries()[kind] || {}).prefix || '',
+    date: new Date().toISOString().slice(0, 10),
+    at: new Date().toISOString(), by: myEmail(), byName: me.name || (AUTH.user && AUTH.user.name) || ''
+  }, fields || {});
+  fresh.docs = billDocs(fresh).concat([doc]);
+  quoteSave(fresh);
+  if (fresh.dealId) logAct({ dealId: fresh.dealId, ownerId: fresh.ownerId, kind: 'note',
+    html: `${esc(BILL_KINDS[kind].title)} <b>${esc(billRef(doc))}</b> issued on quote ${esc(fresh.ref)} · ${esc(qMoney(kind === 'receipt' ? (doc.amount || 0) : fresh.total, fresh))}` });
+  if (SYNC.mode === 'onedrive') { try { await syncNow(); } catch (e) {} }
+  return doc;
+}
+
+/* ---------------------------------------------------- the dialogs */
+function billAskProforma(q) {
+  const valid = new Date(); valid.setDate(valid.getDate() + 14);
+  const dDue = el('input', { class: 'inp', type: 'date', value: (q.expiresAt || valid.toISOString().slice(0, 10)) });
+  const dPo = el('input', { class: 'inp', value: q.buyer.po || '', placeholder: 'if they have given you one' });
+  const dNote = el('textarea', { class: 'inp', rows: 2, placeholder: 'anything the customer should see on it' });
+  const body = el('div', {}, [
+    el('p', { class: 'sub', style: 'margin:0 0 var(--sp-3);line-height:1.55', text:
+      'A proforma confirms the price so the customer can raise an LPO or release a transfer. It carries no TRN and says on its face that it is not a tax invoice.' }),
+    el('div', { class: 'grid2' }, [fld('Valid until', dDue), fld('Their LPO number', dPo)]),
+    fld('Note', dNote)
+  ]);
+  modal('Issue a proforma invoice — ' + (q.name || ''), body, [
+    el('button', { class: 'btn', text: 'Cancel', onclick: closeAll }),
+    el('button', { class: 'btn primary', html: ico('dl', 14) + ' Issue and download', onclick: async () => {
+      closeAll();
+      if (dPo.value.trim()) { q.buyer.po = dPo.value.trim(); quoteSave(q); }
+      const doc = await billIssue(q, 'proforma', { dueDate: dDue.value, notes: dNote.value.trim() });
+      if (!doc) return;
+      render(); await billDownload(getQuote(q.id) || q, doc);
+    } })
+  ]);
+}
+function billAskInvoice(q) {
+  const today = new Date().toISOString().slice(0, 10);
+  const due = new Date(); due.setDate(due.getDate() + 0);
+  const dDate = el('input', { class: 'inp', type: 'date', value: today });
+  const dDue = el('input', { class: 'inp', type: 'date', value: due.toISOString().slice(0, 10) });
+  const dTerms = el('input', { class: 'inp', value: 'Due on receipt' });
+  const dPay = el('input', { class: 'inp', value: (q.schedule || []).length > 1 ? 'As per the payment schedule' : '100% on invoice' });
+  const body = el('div', {}, [
+    el('div', { class: 'alert', style: 'margin:0 0 var(--sp-3);border-color:var(--warning)' }, [
+      el('span', { class: 'ic', html: ico('warn', 16) }),
+      el('div', { style: 'flex:1;line-height:1.55', text:
+        'A tax invoice carries the company TRN and the VAT on it is owed from its date, whether or not the customer pays. Issue it on supply, not to chase an order — a proforma does that.' })
+    ]),
+    el('div', { class: 'grid2' }, [fld('Invoice date', dDate), fld('Due date', dDue),
+      fld('Terms', dTerms), fld('Payment terms', dPay)])
+  ]);
+  modal('Raise a tax invoice — ' + (q.name || ''), body, [
+    el('button', { class: 'btn', text: 'Cancel', onclick: closeAll }),
+    q.buyer.email ? el('button', { class: 'btn', html: ico('mail', 14) + ' Issue and email it', onclick: async () => {
+      closeAll();
+      const doc = await billIssue(q, 'invoice', { date: dDate.value, dueDate: dDue.value,
+        terms: dTerms.value.trim(), payTerms: dPay.value.trim() });
+      if (!doc) return;
+      render(); await billEmail(getQuote(q.id) || q, doc);
+    } }) : null,
+    el('button', { class: 'btn primary', html: ico('dl', 14) + ' Issue and download', onclick: async () => {
+      closeAll();
+      const doc = await billIssue(q, 'invoice', { date: dDate.value, dueDate: dDue.value,
+        terms: dTerms.value.trim(), payTerms: dPay.value.trim() });
+      if (!doc) return;
+      render(); await billDownload(getQuote(q.id) || q, doc);
+    } })
+  ].filter(Boolean));
+}
+
+/* ---------------------------------------------------- email it */
+async function billEmail(q, doc) {
+  const K = BILL_KINDS[doc.kind] || {};
+  const to = [String(q.buyer.email || '').trim()].filter(Boolean);
+  if (!to.length) return toast('No email address for the buyer', 'err');
+  if (SYNC.mode !== 'onedrive') return toast('Sign in with Microsoft to send it from here', 'err');
+  toast('Building the ' + K.short + '…');
+  try {
+    const blob = await billPdfBlob(q, doc);
+    const bytes = await new Promise((res, rej) => {
+      const fr = new FileReader();
+      fr.onload = () => res(String(fr.result).split(',')[1]);
+      fr.onerror = () => rej(new Error('could not read the PDF back'));
+      fr.readAsDataURL(blob);
+    });
+    const cc = [q.sender.email, quoteApprover()].filter(Boolean)
+      .filter((x, i, a) => a.indexOf(x) === i && x.toLowerCase() !== to[0].toLowerCase());
+    const amount = doc.kind === 'receipt' ? (doc.amount || 0) : q.total;
+    const line = doc.kind === 'receipt'
+      ? `We confirm receipt of <b>${esc(qMoney(amount, q))}</b> against ${esc(q.name)}.` +
+        (billDue(q) > 0 ? ` A balance of <b>${esc(qMoney(billDue(q), q))}</b> remains outstanding.` : ' This order is now paid in full.')
+      : doc.kind === 'invoice'
+        ? `Please find tax invoice <b>${esc(billRef(doc))}</b> attached, for <b>${esc(qMoney(amount, q))}</b>, due ${esc(qDate(doc.dueDate))}.`
+        : `Please find our proforma invoice <b>${esc(billRef(doc))}</b> attached, for <b>${esc(qMoney(amount, q))}</b>, valid until ${esc(qDate(doc.dueDate))}.`;
+    const body = `<div style="font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;font-size:15px;line-height:1.65;color:#11151c;max-width:640px">
+      <p>Dear ${esc((q.buyer.name || '').split(' ')[0] || 'Sir/Madam')},</p>
+      <p>${line}</p>
+      <p>Bank transfer details are on the document. Please quote <b>${esc(billRef(doc))}</b> with your payment.</p>
+      <p>${esc(q.sender.name || '')}<br>${esc(q.sender.title || '')}<br>${esc(quoteSeller().name)}<br>${esc(q.sender.phone || '')}</p></div>`;
+    await graphSendMail(to, `${quoteSeller().name} — ${K.title} ${billRef(doc)}`, body, cc,
+      [{ name: billFileName(q, doc), contentType: 'application/pdf', bytes }]);
+    const fresh = getQuote(q.id) || q;
+    fresh.docs = billDocs(fresh).map(d => d.key === doc.key
+      ? Object.assign({}, d, { sentAt: new Date().toISOString(), sentTo: to[0] }) : d);
+    quoteSave(fresh);
+    if (fresh.dealId) logAct({ dealId: fresh.dealId, ownerId: fresh.ownerId, kind: 'note',
+      html: `${esc(K.title)} <b>${esc(billRef(doc))}</b> emailed to ${esc(to[0])}` });
+    render();
+    toast('Sent to ' + to[0] + (cc.length ? ' · copied to ' + cc.join(', ') : ''), 'ok');
+    return true;
+  } catch (e) {
+    toast('Could not send it: ' + String(e.message || e).slice(0, 120), 'err');
+    return false;
+  }
+}
+async function billAttach(q, doc) {
+  if (!q.dealId) return toast('This quote is not on a deal yet', 'err');
+  const d = getDl(q.dealId);
+  if (!d) return toast('That deal is no longer here', 'err');
+  if (SYNC.mode !== 'onedrive') return toast('Sign in with Microsoft — the file goes into the shared folder', 'err');
+  toast('Building the PDF…');
+  try {
+    const blob = await billPdfBlob(q, doc);
+    const file = new File([blob], billFileName(q, doc), { type: 'application/pdf' });
+    await uploadAttachment(d.id, file);
+    logAct({ dealId: d.id, ownerId: q.ownerId, kind: 'note',
+      html: `${esc((BILL_KINDS[doc.kind] || {}).title)} <b>${esc(billRef(doc))}</b> attached to this deal` });
+    render();
+    toast('On the deal', 'ok');
+  } catch (e) { toast('Could not attach it: ' + String(e.message || e).slice(0, 120), 'err'); }
+}
+
+/* ================================================================
+   PAYMENTS
+   Recorded against the quote, because that is what a receipt is for:
+   proof that this money came in against this order. The receipt is a
+   separate document with its own number, issued per payment, so a
+   customer paying in three instalments gets three receipts.
+   ================================================================ */
+function billAskPayment(q) {
+  const dAmt = el('input', { class: 'inp', type: 'number', step: 'any', min: '0',
+    value: String(billDue(q) || q.total || 0) });
+  const dDate = el('input', { class: 'inp', type: 'date', value: new Date().toISOString().slice(0, 10) });
+  const dMethod = el('select', { class: 'inp' }, ['Bank transfer', 'Cheque', 'Card', 'Cash', 'Other']
+    .map(m => el('option', { value: m, text: m })));
+  const dRef = el('input', { class: 'inp', placeholder: 'transfer reference, cheque no.' });
+  const body = el('div', {}, [
+    el('p', { class: 'sub', style: 'margin:0 0 var(--sp-3);line-height:1.55',
+      text: 'Order total ' + qMoney(q.total, q) + ' · received so far ' + qMoney(billPaid(q), q) +
+            ' · outstanding ' + qMoney(billDue(q), q) }),
+    el('div', { class: 'grid2' }, [fld('Amount received', dAmt), fld('Date received', dDate),
+      fld('Method', dMethod), fld('Reference', dRef)])
+  ]);
+  modal('Record a payment — ' + (q.name || ''), body, [
+    el('button', { class: 'btn', text: 'Cancel', onclick: closeAll }),
+    el('button', { class: 'btn primary', html: ico('check', 14) + ' Record it', onclick: () => {
+      const amt = q2(Number(dAmt.value) || 0);
+      if (amt <= 0) return toast('A payment needs an amount', 'err');
+      closeAll();
+      const fresh = getQuote(q.id) || q;
+      fresh.payments = billPays(fresh).concat([{ key: uid('P'), amount: amt, date: dDate.value,
+        method: dMethod.value, reference: dRef.value.trim(), at: new Date().toISOString(), by: myEmail() }]);
+      quoteSave(fresh);
+      if (fresh.dealId) logAct({ dealId: fresh.dealId, ownerId: fresh.ownerId, kind: 'note',
+        html: `Payment of <b>${esc(qMoney(amt, fresh))}</b> recorded against quote ${esc(fresh.ref)}` +
+              (billDue(fresh) > 0 ? ` · ${esc(qMoney(billDue(fresh), fresh))} still outstanding` : ' · paid in full') });
+      render();
+      toast('Recorded' + (billDue(fresh) > 0 ? ' · ' + qMoney(billDue(fresh), fresh) + ' outstanding' : ' · paid in full'), 'ok');
+    } })
+  ]);
+}
+async function billReceiptFor(q, pay) {
+  const had = billDocs(q).find(d => d.kind === 'receipt' && d.paymentKey === pay.key);
+  if (had) return billDownload(q, had);
+  const doc = await billIssue(q, 'receipt', { paymentKey: pay.key, amount: pay.amount, date: pay.date });
+  if (!doc) return;
+  render();
+  return billDownload(getQuote(q.id) || q, doc);
+}
+
+/* ================================================================
+   WHAT IT LOOKS LIKE ON THE QUOTE
+   ================================================================ */
+function billCard(q) {
+  const c = card('Billing documents', billHas(q, 'invoice')
+    ? 'A tax invoice has been raised on this quote'
+    : 'Proforma for the customer to pay against · tax invoice on supply');
+  const acts = el('div', { class: 'qacts' });
+  if (billCanProforma(q)) acts.appendChild(el('button', { class: 'btn', html: ico('clip', 14) + ' ' +
+    (billHas(q, 'proforma') ? 'Issue another proforma' : 'Issue a proforma invoice'),
+    onclick: () => billPriceReady(q) ? billAskProforma(q)
+      : toast('The quote has to be approved first', 'err') }));
+  if (billCanInvoice()) acts.appendChild(el('button', { class: 'btn' + (billHas(q, 'proforma') && !billHas(q, 'invoice') ? ' primary' : ''),
+    html: ico('note', 14) + ' ' + (billHas(q, 'invoice') ? 'Raise another tax invoice' : 'Raise the tax invoice'),
+    onclick: () => billPriceReady(q) ? billAskInvoice(q)
+      : toast('The quote has to be approved first', 'err') }));
+  if (billCanProforma(q)) acts.appendChild(el('button', { class: 'btn', html: ico('check', 14) + ' Record a payment',
+    onclick: () => billAskPayment(q) }));
+  c.body.appendChild(acts);
+
+  if (!billCanInvoice() && billCanProforma(q)) c.body.appendChild(el('p', { class: 'sub',
+    style: 'margin:var(--sp-3) 0 0;line-height:1.55',
+    text: 'Tax invoices carry the company TRN and are raised by ' + quoteApprover() + '. Send the customer a proforma and ask ' +
+          'for the tax invoice once it ships.' }));
+
+  /* money in */
+  if (billPays(q).length) {
+    const paid = el('div', { style: 'margin-top:var(--sp-3)' });
+    paid.appendChild(el('div', { class: 'sub', style: 'margin-bottom:6px',
+      text: 'Received ' + qMoney(billPaid(q), q) + ' of ' + qMoney(q.total, q) +
+            (billDue(q) > 0 ? ' · ' + qMoney(billDue(q), q) + ' outstanding' : ' · paid in full') }));
+    billPays(q).slice().sort((a, b) => String(b.date || '').localeCompare(String(a.date || ''))).forEach(p => {
+      const rec = billDocs(q).find(d => d.kind === 'receipt' && d.paymentKey === p.key);
+      paid.appendChild(el('div', { class: 'brow' }, [
+        el('div', { style: 'flex:1;min-width:0' }, [
+          el('b', { text: qMoney(p.amount, q) }),
+          el('div', { class: 'sub', text: [qDate(p.date), p.method, p.reference].filter(Boolean).join(' · ') })
+        ]),
+        rec ? el('span', { class: 'tag good', text: 'Receipt ' + billRef(rec) }) : null,
+        el('button', { class: 'btn sm', html: ico('dl', 13) + ' ' + (rec ? 'Receipt' : 'Issue a receipt'),
+          onclick: () => billReceiptFor(q, p) })
+      ].filter(Boolean)));
+    });
+    c.body.appendChild(paid);
+  }
+
+  /* what has been issued */
+  const docs = billDocs(q).slice().sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')));
+  if (docs.length) {
+    const list = el('div', { style: 'margin-top:var(--sp-3)' });
+    docs.forEach(d => {
+      const K = BILL_KINDS[d.kind] || {};
+      list.appendChild(el('div', { class: 'brow' }, [
+        el('div', { style: 'flex:1;min-width:0' }, [
+          el('b', { text: K.title + ' ' + billRef(d) }),
+          el('div', { class: 'sub', text: [qDate(d.date), 'by ' + (d.byName || d.by || ''),
+            d.sentTo ? 'emailed to ' + d.sentTo : null].filter(Boolean).join(' · ') })
+        ]),
+        el('button', { class: 'btn sm', html: ico('dl', 13) + ' PDF', onclick: () => billDownload(q, d) }),
+        q.buyer.email ? el('button', { class: 'btn sm', html: ico('mail', 13) + ' Email',
+          onclick: () => billEmail(q, d) }) : null,
+        q.dealId ? el('button', { class: 'btn sm', html: ico('link', 13) + ' Deal',
+          onclick: () => billAttach(q, d) }) : null
+      ].filter(Boolean)));
+    });
+    c.body.appendChild(list);
+  }
+  return c.node;
+}
+/* ---------------------------------------------------- end billing */
+
 const QUOTE_SRC_FILE = 'sales-tracker.json';
 async function quoteSourceRead() {
   await resolveDrive();
@@ -19994,6 +20556,19 @@ function viewQuotes(root) {
   if (VIEW.quoteOpen) { const q = getQuote(VIEW.quoteOpen); if (q) return quoteDetail(root, q); VIEW.quoteOpen = null; }
   const all = quoteScope();
   const f = VIEW.quoteF = VIEW.quoteF || {};
+  /* Two documents sharing a number can only happen if two people issued
+     while one was offline. It is rare, it reaches a customer, and it is not
+     something to fix behind anybody's back — so it is said out loud and
+     left for a person to decide. */
+  billClashes().forEach(c => root.appendChild(el('div', { class: 'alert',
+    style: 'margin-bottom:var(--sp-3);border-color:var(--critical)' }, [
+    el('span', { class: 'ic', html: ico('warn', 16) }),
+    el('div', { style: 'flex:1;line-height:1.55', html:
+      `Two ${esc((BILL_KINDS[c.kind] || {}).label || c.kind)}s were issued with the same number ` +
+      `<b>${esc(String(c.no).padStart(4, '0'))}</b> — on ${c.quotes.map(x => esc(x.name || x.ref)).join(' and ')}. ` +
+      'That happens when two people issue one while a browser is offline. Re-issue one of them and tell the customer ' +
+      'which number stands.' })
+  ])));
 
   root.appendChild(viewHead(null, [
     isReadOnly() ? null : el('button', { class: 'btn primary', html: ico('plus', 14) + ' New quote',
@@ -20177,6 +20752,7 @@ function quoteDetail(root, q) {
       'It goes for everyone on the next sync. The PDF already on the deal stays where it is.',
       'Delete', () => { remove('quotes', q.id); VIEW.quoteOpen = null; render(); toast('Deleted'); }) }));
   root.appendChild(el('div', { class: 'card' }, [acts]));
+  root.appendChild(billCard(q));
 
   /* ---- the facts ---- */
   const g = el('div', { class: 'grid2' });
@@ -22738,6 +23314,51 @@ function viewSettings(root) {
   c5.body.appendChild(bts);
   c5.node.classList.add('span2');
   g.appendChild(c5.node);
+
+  /* ---- billing document numbering ---- */
+  const cB = card('Invoice numbering', 'Where each series of documents carries on from');
+  {
+    const ser = billSeries();
+    const mineB = canApproveQuotes();
+    const rowsB = el('div');
+    const fields = [];
+    [['invoice', 'Tax invoices'], ['proforma', 'Proforma invoices'], ['receipt', 'Receipts']].forEach(([k, label]) => {
+      const issued = billAllDocs().filter(x => x.d.kind === k).length;
+      const pre = el('input', { class: 'inp', style: 'width:6rem', value: (ser[k] || {}).prefix || '',
+        placeholder: 'none', disabled: !mineB });
+      const last = el('input', { class: 'inp', style: 'width:9rem', type: 'number', step: '1', min: '0',
+        value: String((ser[k] || {}).last || 0), disabled: !mineB });
+      fields.push([k, pre, last]);
+      rowsB.appendChild(el('div', { class: 'brow' }, [
+        el('div', { style: 'flex:1;min-width:160px' }, [
+          el('b', { text: label }),
+          el('div', { class: 'sub', text: (issued ? issued + ' issued here' : 'none issued here yet') +
+            ' · next is ' + ((ser[k] || {}).prefix || '') + String(billNextNo(k)).padStart(4, '0') })
+        ]),
+        fld('Prefix', pre), fld('Last number used before the CRM', last)
+      ]));
+    });
+    cB.body.appendChild(rowsB);
+    cB.body.appendChild(el('p', { class: 'sub', style: 'margin:var(--sp-3) 0 0;line-height:1.55', text:
+      'The next number is always one above the highest already issued, so a number is never reused. The figure here is ' +
+      'only a floor for a series that began somewhere else — set it once to the last number the old sales tracker used, ' +
+      'then leave it alone.' }));
+    cB.body.appendChild(mineB
+      ? el('div', { style: 'margin-top:var(--sp-3)' }, [
+          el('button', { class: 'btn primary', html: ico('check', 14) + ' Save numbering', onclick: () => {
+            const next = {};
+            fields.forEach(([k, pre, last]) => next[k] =
+              { prefix: pre.value.trim(), last: Math.max(0, parseInt(last.value, 10) || 0) });
+            DB.config.billSeries = next;
+            DB.config._v = now(); SYNC.dirty.add('config'); touch('config');
+            render(); toast('Saved', 'ok');
+          } })
+        ])
+      : el('p', { class: 'sub', style: 'margin:var(--sp-3) 0 0',
+          text: 'Only ' + quoteApprover() + ' can change these.' }));
+  }
+  cB.node.classList.add('span2');
+  g.appendChild(cB.node);
 
   { const cRef = refSettingsCard(); cRef.classList.add('span2'); g.appendChild(cRef); }
 
