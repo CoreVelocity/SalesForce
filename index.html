@@ -2339,7 +2339,7 @@ body.infoprint nav.side,body.infoprint header.top,body.infoprint .infobar{displa
 
 /* Bump VERSION on every build. It shows on the sign-in card, in the sidebar
    and in Settings, so a rep on a stale cached copy is obvious at a glance. */
-const VERSION = '1.91.0';
+const VERSION = '1.92.0';
 const RELEASED = '2026-10-03';
 
 const CFG = {
@@ -5517,6 +5517,8 @@ function viewDashboard(root) {
   ]));
   const rb = rolesBanner();
   if (rb) root.appendChild(rb);
+  const ub = unreachableBanner();
+  if (ub) root.appendChild(ub);
   const ob = overdueBanner();
   if (ob) root.appendChild(ob);
   const order = widgetOrder().filter(id => !widgetOff().includes(id));
@@ -6077,6 +6079,186 @@ function claimOwner() {
     } })
   ]);
 }
+
+/* ================================================================
+   PEOPLE THE TOOL CANNOT REACH
+
+   A rep's email address was taken off the team list in Settings. Nothing
+   in the tool said a word, and for days nobody was emailed their
+   handovers. That is the fault worth fixing — not the missing address,
+   which is a typo anybody can make, but the silence around it.
+
+   The address is load-bearing in three places that all failed quietly:
+
+     the service       pendingHandovers() drops a lead whose rep has no
+                       address, so it never even enters the queue — no
+                       error, no count, nothing on the lead
+     this browser      the automatic path returns false and says nothing;
+                       only a human pressing Send ever saw a warning
+     approvals         notifyDecision() reads "no email on file — stay
+                       quiet" in as many words
+
+   So the condition gets a name and a place on the screen. An active
+   person who can be given work and cannot be emailed is a hole in the
+   process, and it is now stated on the dashboard, in Settings, on the
+   mail card, and when somebody saves a record that creates one.
+
+   And because the handovers that were missed are not re-sent by magic —
+   the service only looks back a week — there is a button that marks them
+   held, which is the one marker both senders already honour for thirty
+   days. Adding the address back is then enough for the rep to be told.
+   ================================================================ */
+const mailable = o => String((o && o.email) || '').includes('@');
+/* Inactive people are not a hole: nothing is assigned to them. Read-only
+   people are not either — they are not given leads. */
+const ownerTakesWork = o => o && o.active !== false && (ROLE_MAP[o.role] || 'write') !== 'read';
+function unreachableOwners() {
+  return (DB.owners || []).filter(o => !o._del && ownerTakesWork(o) && !mailable(o))
+    .sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+}
+/* The part that costs money: leads sitting with somebody who was never
+   told about them. Only the ones still worth telling — an old lead or one
+   already worked is not a missed handover. */
+function unreachableLeads() {
+  const ids = new Set(unreachableOwners().map(o => String(o.id)));
+  if (!ids.size) return [];
+  const cut = Date.parse((DB.config || {}).leadMailNotBefore || '') || 0;
+  return live('leads').filter(l => l.assignee && ids.has(String(l.assignee)) &&
+    !l.mailedAt && !l.withAgent && l.stage !== 'Lost' &&
+    (!cut || (Date.parse(l.handoverDue || l.createdAt || '') || 0) >= cut));
+}
+/* ALREADY SENT, TO THE WRONG PERSON.
+   When a rep has no address the service does not fail — it falls through to
+   the CC and stamps the lead as mailed. So these are invisible to every
+   "was it sent?" check in the tool: they were sent, just not to the rep.
+   The service marks them now; this is where they are read back. */
+const misdirectedLeads = () => live('leads').filter(l => l.mailedMissedRep);
+
+const unreachableDeals = () => {
+  const ids = new Set(unreachableOwners().map(o => String(o.id)));
+  return ids.size ? live('deals').filter(d => isOpen(d) && ids.has(String(d.ownerId))) : [];
+};
+
+/* ---------------------------------------------------- said on the dashboard
+   Not behind the roles banner. That one hides itself the moment one admin
+   has an address, which is exactly the state this fault lives in. */
+function unreachableBanner() {
+  const who = unreachableOwners();
+  if (!who.length) return null;
+  const leads = unreachableLeads(), deals = unreachableDeals();
+  const names = who.map(o => o.name || 'unnamed');
+  const n = el('div', { class: 'alert', style: 'border-color:var(--critical)' });
+  n.appendChild(el('span', { class: 'ic', html: ico('warn', 18), style: 'color:var(--critical)' }));
+  n.appendChild(el('div', { style: 'flex:1;min-width:0;line-height:1.55', html:
+    `<b>${names.length === 1 ? names[0] + ' has' : names.length + ' people have'} no email address on the team list</b> — ` +
+    `${names.length === 1 ? 'they get' : 'they get'} no handover emails, no deal assignments and no approval replies, and ` +
+    `nothing anywhere says so at the time. ` +
+    (names.length > 1 ? esc(names.slice(0, 4).join(', ')) +
+      (names.length > 4 ? ' and ' + (names.length - 4) + ' more' : '') + '. ' : '') +
+    (leads.length ? `<b>${leads.length} lead${leads.length === 1 ? '' : 's'}</b> ${leads.length === 1 ? 'is' : 'are'} ` +
+      `sitting with ${names.length === 1 ? 'them' : 'them'} unannounced` +
+      (deals.length ? `, and ${deals.length} open deal${deals.length === 1 ? '' : 's'}` : '') + '.'
+      : deals.length ? `${deals.length} open deal${deals.length === 1 ? '' : 's'} ${deals.length === 1 ? 'is' : 'are'} theirs.` : '') }));
+  if (isAdmin()) n.appendChild(el('button', { class: 'btn sm primary', text: 'Fix it',
+    onclick: () => { go('settings'); setTimeout(() => editOwner(who[0]), 120); } }));
+  return n;
+}
+
+/* ---------------------------------------------------- and on the mail card */
+function unreachableCardBlock() {
+  const who = unreachableOwners();
+  const miss = misdirectedLeads();
+  const wrap = el('div', { style: 'margin-top:var(--sp-4);padding-top:var(--sp-3);border-top:1px solid var(--line)' });
+  wrap.appendChild(el('div', { style: 'font-weight:600', text: 'Everybody the tool can reach' }));
+  if (miss.length) {
+    const names = [...new Set(miss.map(l => l.mailedMissedRep))];
+    wrap.appendChild(el('p', { class: 'sub', style: 'margin:var(--sp-2) 0 var(--sp-3);line-height:1.6;' +
+      'color:var(--critical-ink);background:var(--critical-bg);padding:var(--sp-2) var(--sp-3);border-radius:var(--r-sm)',
+      html: `<b>${miss.length} handover${miss.length === 1 ? '' : 's'} went to the copy address instead of the rep</b> — ` +
+        esc(names.join(', ')) + ` had no email on the team list at the time, so the mail was sent but the ` +
+        `${names.length === 1 ? 'rep' : 'reps'} never saw it. These are already marked as sent, so nothing will ` +
+        `re-send them on its own.` }));
+    if (isAdmin()) wrap.appendChild(el('button', { class: 'btn', style: 'margin-bottom:var(--sp-3)',
+      html: ico('mail', 14) + ` Send those ${miss.length} again, to the rep`,
+      onclick: () => confirmDo('Send the misdirected handovers again',
+        `${miss.length} lead${miss.length === 1 ? '' : 's'} will be queued to go out again, this time to ` +
+        esc(names.join(', ')) + `. Anybody still without an address on the team list gets nothing — add those first.`,
+        'Queue them', () => {
+          const at = new Date().toISOString(); let n = 0;
+          misdirectedLeads().forEach(l => {
+            const rep = DB.owners.find(x => String(x.id) === String(l.assignee));
+            if (!mailable(rep)) return;            /* still unreachable — leave it */
+            l.mailedAt = null; l.mailedMissedRep = null;
+            l.mailHeld = { at, wanted: mailFrom() || '', by: myMail() || 'admin' };
+            leadAddLog(l, 'Queued again — the first handover went to the copy address because the rep had no email.', true);
+            leadSave(l); n++;
+          });
+          render();
+          toast(n ? n + ' queued to go to the rep' : 'Add the addresses first — nothing was queued', n ? 'ok' : 'warn');
+        }) }));
+  }
+  if (!who.length) {
+    wrap.appendChild(el('p', { class: 'sub', style: 'margin:var(--sp-2) 0 0;line-height:1.6',
+      text: 'Every active person has an email address on them, so a handover has somewhere to go. ' +
+            'Taking an address off is what stopped the notifications before — the dashboard says so now if it happens again.' }));
+    return wrap;
+  }
+  const leads = unreachableLeads();
+  wrap.appendChild(el('p', { class: 'sub', style: 'margin:var(--sp-2) 0 0;line-height:1.6;color:var(--critical-ink);' +
+    'background:var(--critical-bg);padding:var(--sp-2) var(--sp-3);border-radius:var(--r-sm)',
+    html: `<b>${who.length === 1 ? '1 person has' : who.length + ' people have'} no address</b>: ` +
+      who.map(o => esc(o.name || 'unnamed')).join(', ') + '. Nothing is emailed to them by this tool or by the service.' }));
+  who.forEach(o => wrap.appendChild(el('div', { class: 'brow' }, [
+    el('div', { style: 'flex:1;min-width:0' }, [
+      el('b', { text: o.name || 'unnamed' }),
+      el('div', { class: 'sub', text: [roleLabel(o.role),
+        ownedDeals(o.id).filter(isOpen).length + ' open deals',
+        unreachableLeads().filter(l => String(l.assignee) === String(o.id)).length + ' leads never announced'
+      ].join(' · ') })
+    ]),
+    isAdmin() ? el('button', { class: 'btn sm', html: ico('edit', 13) + ' Add the address',
+      onclick: () => editOwner(o) }) : null
+  ].filter(Boolean))));
+  if (leads.length && isAdmin()) {
+    wrap.appendChild(el('p', { class: 'sub', style: 'margin:var(--sp-3) 0 0;line-height:1.55',
+      text: 'The service only looks back a week, so the older of these will never be emailed on their own once the ' +
+            'addresses are back. Marking them held puts them back in the queue for thirty days — do it after the ' +
+            'addresses are in, not before.' }));
+    wrap.appendChild(el('button', { class: 'btn', style: 'margin-top:var(--sp-2)',
+      html: ico('mail', 14) + ` Queue the ${leads.length} missed handover${leads.length === 1 ? '' : 's'}`,
+      onclick: () => confirmDo('Queue the missed handovers',
+        `${leads.length} lead${leads.length === 1 ? '' : 's'} assigned to ${who.map(o => o.name).join(', ')} ` +
+        `${leads.length === 1 ? 'is' : 'are'} marked as waiting to be sent. Once each person has an email address on ` +
+        'them, the service sends these on its next run — one email per lead. Nothing goes out to anybody who still ' +
+        'has no address.', 'Queue them', () => {
+          const at = new Date().toISOString();
+          leads.forEach(l => {
+            l.mailHeld = { at, wanted: mailFrom() || '', by: myMail() || 'admin' };
+            leadAddLog(l, 'Queued for handover — the rep had no email address when it arrived.', true);
+            leadSave(l);
+          });
+          render();
+          toast(`${leads.length} queued — they go out once the addresses are on`, 'ok');
+        }) }));
+  }
+  return wrap;
+}
+
+/* ---------------------------------------------------- said when it is caused
+   Not a block. A person legitimately has no mailbox sometimes, and a tool
+   that refuses the save just gets worked around. It says what will break. */
+function unreachableWarn(o, after) {
+  if (!ownerTakesWork(o) || mailable(o)) return after();
+  const n = ownedDeals(o.id).filter(isOpen).length;
+  confirmDo(`${o.name || 'This person'} will not be emailed anything`,
+    `With no email address on them, ${(o.name || 'they').split(' ')[0]} gets no handover when a lead is routed to ` +
+    `them, no notice when a deal is assigned, and no reply when an approval is decided. Nothing warns anyone at the ` +
+    `time it happens — the lead simply sits there.` +
+    (n ? ` ${n} open deal${n === 1 ? ' is' : 's are'} theirs right now.` : '') +
+    ` If they genuinely have no mailbox, set them to read-only instead so nothing is routed to them.`,
+    'Save anyway', after);
+}
+/* ---------------------------------------------------- end unreachable */
 
 function rolesBanner() {
   if (!AUTH.user || reachableAdmin() || !DB.owners.length) return null;
@@ -22683,8 +22865,11 @@ function viewSettings(root) {
           return `<span class="tag ${r === 'admin' ? 'info' : r === 'read' ? 'warn' : ''}">${esc(roleLabel(o.role))}</span>`; } },
       { h: 'Region', v: o => ownerRegion(o.id), r: o => { const r = ownerRegion(o.id);
           return r === UNASSIGNED_REGION ? '<span class="cellsub">not set</span>' : esc(r); } },
-      { h: 'Status', v: o => o.active ? 1 : 0, r: o => o.active
-          ? '<span class="tag good">active</span>' : '<span class="tag">inactive</span>' },
+      { h: 'Status', v: o => o.active ? 1 : 0, r: o => (o.active
+          ? '<span class="tag good">active</span>' : '<span class="tag">inactive</span>') +
+          /* The address is load-bearing: without it this person is never
+             emailed a handover, and nothing used to say so. */
+          (ownerTakesWork(o) && !mailable(o) ? ' <span class="tag bad">no email</span>' : '') },
       { h: `Target ${b.label} (${CFG.currency})`, num: true,
         v: o => ((DB.config.targets || {})[o.id] || {})[b.label] || 0,
         r: o => { const v = ((DB.config.targets || {})[o.id] || {})[b.label];
@@ -23408,6 +23593,8 @@ function editOwner(o) {
       }
       o.role = rl.value; o.active = ac.value === '1';
       o.salesRegion = rg.value || null;
+      /* Deciding here, before the write, because the answer can be "no". */
+      const finish = () => {
       o.joinDate = jd.value || null;
       o.initials = initials(o.name);
       if (isNew) DB.owners.push(o);
@@ -23417,6 +23604,8 @@ function editOwner(o) {
       else DB.config.targets[o.id][b.label] = Number(tg.value);
       DB.config._v = now(); touch('config', 'owners');
       closeAll(); render(); toast(isNew ? 'Person added' : 'Saved', 'ok');
+      };
+      unreachableWarn(o, finish);
     } })
   ].filter(Boolean));
 }
@@ -24514,6 +24703,10 @@ function mailFromCard() {
     if (!mailLocked()) c.body.appendChild(mailStrictToggle());
     c.body.appendChild(mailAuditBlock(cur));
   }
+  /* Outside the `if (cur)`. Who the tool can reach has nothing to do with
+     whether one from-address has been chosen, and putting it in there would
+     have hidden it in precisely the state it exists to report. */
+  c.body.appendChild(unreachableCardBlock());
   paint();
   return c.node;
 }
