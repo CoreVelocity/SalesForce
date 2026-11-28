@@ -2339,7 +2339,7 @@ body.infoprint nav.side,body.infoprint header.top,body.infoprint .infobar{displa
 
 /* Bump VERSION on every build. It shows on the sign-in card, in the sidebar
    and in Settings, so a rep on a stale cached copy is obvious at a glance. */
-const VERSION = '1.92.0';
+const VERSION = '1.93.0';
 const RELEASED = '2026-10-03';
 
 const CFG = {
@@ -3096,6 +3096,126 @@ let BATCH = 0;
    in here is taken from the shared folder rather than pushed over it — see
    the config merge in syncNow(). `touch('config')` on its own means settings;
    a caller that edited the team or the stages says so. */
+/* ================================================================
+   SETTINGS THAT TWO BROWSERS CAN BOTH EDIT
+
+   Terms written in Settings came back a few minutes later as though
+   nobody had written them. The cause is the one already documented above
+   leadTold, hitting a different field.
+
+   The settings half of the config document is written WHOLE. On the way
+   in there is a guard — take the remote copy only if it is newer — but it
+   is skipped entirely by `!CFGEDIT.has('settings')`, meaning a session
+   that has edited any setting refuses to read what anybody else wrote and
+   then writes its own whole copy over the top. Two people in Settings at
+   once, or one person and one stale tab, and the later write erases the
+   earlier one's work. Terms are simply the biggest thing in there, so
+   they are what gets noticed.
+
+   A version older than this one makes it worse, because it writes a
+   config document with no idea these fields exist at all.
+
+   So the term libraries stop being plain settings. Each entry carries the
+   time it was written, the two copies are merged entry by entry in both
+   directions on every sync whatever this session has touched, and the
+   newest write of each entry wins. A deletion is remembered as a stamp
+   with nothing under it, so removing a term set still removes it rather
+   than being treated as an older copy and restored.
+
+   The useful consequence: this build repairs the damage an older one
+   does. When a browser on an old version writes a config with the terms
+   stripped out, the stamps here are newer than anything up there, so the
+   next sync from this build puts them back.
+   ================================================================ */
+
+/* Entry by entry, newest stamp wins. A missing stamp is zero, so a copy
+   written by a build that knows nothing about stamps always loses to a
+   deliberate edit — which is exactly how an old tab's damage is undone.
+   On a tie, whichever side still has the entry keeps it: never lose
+   somebody's work to a coin toss. */
+function mergeStamped(theirs, theirAt, mine, mineAt) {
+  const T = theirs && typeof theirs === 'object' ? theirs : {};
+  const M = mine && typeof mine === 'object' ? mine : {};
+  const TA = theirAt && typeof theirAt === 'object' ? theirAt : {};
+  const MA = mineAt && typeof mineAt === 'object' ? mineAt : {};
+  const has = (o, k) => Object.prototype.hasOwnProperty.call(o, k) && o[k] != null;
+  const val = {}, at = {};
+  new Set([...Object.keys(T), ...Object.keys(M), ...Object.keys(TA), ...Object.keys(MA)])
+    .forEach(k => {
+      const ta = Number(TA[k]) || 0, ma = Number(MA[k]) || 0;
+      const src = ma > ta ? M : ta > ma ? T : (has(M, k) ? M : T);
+      const stamp = Math.max(ta, ma);
+      if (has(src, k)) { val[k] = src[k]; if (stamp) at[k] = stamp; }
+      else if (stamp) at[k] = stamp;         /* deleted, and remembered as deleted */
+    });
+  return { val, at };
+}
+/* The same idea for a setting that is one value rather than a map of
+   them — billSeries, which an older build also writes away. */
+function mergeOne(theirs, theirAt, mine, mineAt) {
+  const ta = Number(theirAt) || 0, ma = Number(mineAt) || 0;
+  if (ma > ta) return { val: mine, at: ma };
+  if (ta > ma) return { val: theirs, at: ta };
+  return { val: mine !== undefined && mine !== null ? mine : theirs, at: ma || ta };
+}
+
+/* Which settings are merged this way rather than written whole. Each is a
+   map of entries people edit one at a time from more than one browser. */
+const CFG_STAMPED = [['quoteTerms', 'quoteTermsAt'], ['quotePayTerms', 'quotePayTermsAt']];
+const CFG_STAMPED_ONE = [['billSeries', 'billSeriesAt']];
+
+/* Applied on the way in and again on the way out, against the copy just
+   read, so an entry written seconds ago by somebody else is carried
+   rather than dropped. Deliberately not guarded by CFGEDIT: a session
+   that has edited a setting is the one most likely to be holding a stale
+   copy of everything else. */
+function cfgMergeStamped(into, rc) {
+  if (!into) return into;
+  let repair = false;
+  const differs = (a, b) => JSON.stringify(a == null ? null : a) !== JSON.stringify(b == null ? null : b);
+  CFG_STAMPED.forEach(([k, kAt]) => {
+    const m = mergeStamped(rc && rc[k], rc && rc[kAt], into[k], into[kAt]);
+    if (Object.keys(m.val).length || Object.keys(m.at).length) { into[k] = m.val; into[kAt] = m.at; }
+    if (rc && differs(rc[k], into[k])) repair = true;
+  });
+  CFG_STAMPED_ONE.forEach(([k, kAt]) => {
+    const m = mergeOne(rc && rc[k], rc && rc[kAt], into[k], into[kAt]);
+    if (m.val !== undefined && m.val !== null) { into[k] = m.val; if (m.at) into[kAt] = m.at; }
+    if (rc && differs(rc[k], into[k])) repair = true;
+  });
+  /* WHAT IS STORED IS WHAT MATTERS, NOT WHAT IS IN MEMORY.
+
+     Object.assign never deletes, so a copy that arrives without the terms
+     leaves this session's own copy intact — and the terms look fine right
+     up until somebody reloads, because the DOCUMENT up there lost them and
+     nothing was ever written to put them back. A session only writes when
+     it has edited something, and reading is not editing.
+
+     So: having merged, if what is stored still disagrees with what we
+     hold, this session owes the folder a write. That is what turns the
+     merge into a repair rather than a local illusion. */
+  CFG_REPAIR.owed = CFG_REPAIR.owed || repair;
+  return into;
+}
+/* Set by the merge, read by the write below, cleared once written. */
+const CFG_REPAIR = { owed: false };
+
+/* Writing one entry. Everything that edits a term library goes through
+   here, so nothing can be saved without the time it was saved at. */
+function cfgStampPut(key, atKey, entry, rows) {
+  const c = DB.config || (DB.config = {});
+  const lib = Object.assign({}, c[key] && typeof c[key] === 'object' ? c[key] : {});
+  if (rows == null) delete lib[entry]; else lib[entry] = rows;
+  c[key] = lib;
+  c[atKey] = Object.assign({}, c[atKey] || {}, { [entry]: now() });
+  c._v = now();
+  touch('config');
+}
+const termsPut  = (type, rows) => cfgStampPut('quoteTerms', 'quoteTermsAt', type, rows);
+const termsDrop = type => cfgStampPut('quoteTerms', 'quoteTermsAt', type, null);
+const payTermsPut = (mode, rows) => cfgStampPut('quotePayTerms', 'quotePayTermsAt', mode, rows);
+/* ---------------------------------------------------- end config merge */
+
 const CFGEDIT = new Set();
 function touch(shard, part) {
   SYNC.dirty.add(shard);
@@ -4229,12 +4349,23 @@ async function syncRun(o) {
          directions, whatever else this session has touched. Nothing is ever
          removed here — only the prune in toldRecord drops anything. */
       DB.config.leadTold = mergeTold(rc.leadTold, DB.config.leadTold);
+      /* The term libraries are not plain settings either — two people edit
+         them one entry at a time, and the whole-document write below would
+         make the later save erase the earlier one. Merged entry by entry,
+         in both directions, before the assign so the assign cannot undo it
+         and again after so it cannot either. */
+      cfgMergeStamped(DB.config, rc);
+      const stampedKeep = {};
+      CFG_STAMPED.concat(CFG_STAMPED_ONE).forEach(([k, kAt]) => {
+        if (DB.config[k] !== undefined) stampedKeep[k] = DB.config[k];
+        if (DB.config[kAt] !== undefined) stampedKeep[kAt] = DB.config[kAt];
+      });
       /* plain settings (targets, thresholds, regions, approver…) stay
          whole-document, but never clobber a newer remote */
       if ((rc._v || 0) > (DB.config._v || 0) && !CFGEDIT.has('settings')) {
         const keep = {};
         CFGEDIT.forEach(k => { if (DB.config[k] !== undefined) keep[k] = DB.config[k]; });
-        DB.config = Object.assign(DB.config, rc, keep);
+        DB.config = Object.assign(DB.config, rc, keep, stampedKeep);
       }
       parts.forEach(k => {
         const theirs = rc[k];
@@ -4251,12 +4382,19 @@ async function syncRun(o) {
     const iChanged = parts.filter(k => CFGEDIT.has(k) && Array.isArray(DB[k]) && DB[k].length);
     const settingsChanged = CFGEDIT.has('settings');
     const firstEver = !rc && (SYNC.loaded || DB.owners.length);
-    if (iChanged.length || settingsChanged || firstEver) {
+    /* A read is not an edit, so a session that merely noticed the stored
+       copy had lost somebody's terms would hold the repair in memory and
+       never write it — and the next reload would lose them again. */
+    const owedRepair = CFG_REPAIR.owed;
+    if (iChanged.length || settingsChanged || firstEver || owedRepair) {
       DB.config._v = now();
       const doc = Object.assign({ shard: 'config' }, DB.config, { meta: DB.meta });
       /* and again on the way out, against the copy just read, so an entry
          written by the service seconds ago is carried rather than dropped */
       doc.leadTold = mergeTold(rc && rc.leadTold, DB.config.leadTold);
+      /* Same for the term libraries: whatever somebody else wrote in the
+         seconds since the read is carried out again, not written over. */
+      cfgMergeStamped(doc, rc);
       parts.forEach(k => {
         /* keep whatever is up there for a part we did not touch */
         const mine = Array.isArray(DB[k]) && DB[k].length ? DB[k] : null;
@@ -4264,6 +4402,7 @@ async function syncRun(o) {
         doc[k] = (CFGEDIT.has(k) && mine) ? mine : (theirs || mine || []);
       });
       await writeShard('config', doc);
+      CFG_REPAIR.owed = false;
     }
     CFGEDIT.clear();
     SYNC.dirty.delete('config');
@@ -20698,20 +20837,22 @@ async function quoteImport(opt) {
      without its terms is not the quote that was sent. */
   let terms = 0, pay = 0;
   if (o.terms !== false && data.termTemplates && typeof data.termTemplates === 'object') {
-    const lib = Object.assign({}, quoteTermsLib());
     Object.keys(data.termTemplates).forEach(k => {
       const rowsIn = (data.termTemplates[k] || []).filter(r => r && (r.label || r.detail));
-      if (rowsIn.length) { lib[k] = rowsIn.map(r => ({ label: r.label || '', detail: r.detail || '', scope: r.scope || 'unique' })); terms++; }
+      if (rowsIn.length) {
+        termsPut(k, rowsIn.map(r => ({ label: r.label || '', detail: r.detail || '', scope: r.scope || 'unique' })));
+        terms++;
+      }
     });
-    DB.config.quoteTerms = lib;
   }
   if (o.terms !== false && data.paymentTerms && typeof data.paymentTerms === 'object') {
-    const p = quotePayTermsLib();
     ['full', 'installment'].forEach(k => {
       const rowsIn = (data.paymentTerms[k] || []).filter(r => r && (r.label || r.detail));
-      if (rowsIn.length) { p[k] = rowsIn.map(r => ({ label: r.label || '', detail: r.detail || '' })); pay++; }
+      if (rowsIn.length) {
+        payTermsPut(k, rowsIn.map(r => ({ label: r.label || '', detail: r.detail || '' })));
+        pay++;
+      }
     });
-    DB.config.quotePayTerms = p;
   }
   DB.config.quoteImportAt = new Date().toISOString();
   DB.config.quoteImportCount = (DB.config.quoteImportCount || 0) + made.length;
@@ -23535,6 +23676,7 @@ function viewSettings(root) {
             fields.forEach(([k, pre, last]) => next[k] =
               { prefix: pre.value.trim(), last: Math.max(0, parseInt(last.value, 10) || 0) });
             DB.config.billSeries = next;
+            DB.config.billSeriesAt = now();
             DB.config._v = now(); SYNC.dirty.add('config'); touch('config');
             render(); toast('Saved', 'ok');
           } })
@@ -24566,16 +24708,16 @@ function quoteTermsEdit(type) {
   ]), [
     el('button', { class: 'btn', text: 'Cancel', onclick: closeAll }),
     type ? el('button', { class: 'btn ghost', style: 'color:var(--critical-ink)', text: 'Delete this set',
-      onclick: () => { delete lib[type]; DB.config.quoteTerms = lib; DB.config._v = now(); touch('config');
+      onclick: () => { termsDrop(type);
         closeAll(); render(); toast('Removed'); } }) : null,
     el('button', { class: 'btn primary', text: 'Save', onclick: () => {
       const t = typed.value.trim();
       if (!t) return toast('Pick or name the terms type — that is what links these to a product', 'err');
       const keep = rows.filter(r => (r.label || '').trim() || (r.detail || '').trim());
       if (!keep.length) return toast('Write at least one term', 'err');
-      if (type && type !== t) delete lib[type];
-      lib[t] = keep.map(r => ({ label: (r.label || '').trim(), detail: (r.detail || '').trim(), scope: r.scope || 'unique' }));
-      DB.config.quoteTerms = lib;
+      if (type && type !== t) termsDrop(type);
+      termsPut(t, keep.map(r => ({ label: (r.label || '').trim(), detail: (r.detail || '').trim(),
+        scope: r.scope || 'unique' })));
       /* The link, written onto the products themselves. */
       let on = 0, off = 0;
       batch(() => live('products').forEach(p => {
@@ -24622,9 +24764,8 @@ function quotePayTermsEdit(mode, label) {
   ]), [
     el('button', { class: 'btn', text: 'Cancel', onclick: closeAll }),
     el('button', { class: 'btn primary', text: 'Save', onclick: () => {
-      lib[mode] = rows.filter(r => (r.label || '').trim() || (r.detail || '').trim())
-        .map(r => ({ label: (r.label || '').trim(), detail: (r.detail || '').trim() }));
-      DB.config.quotePayTerms = lib; DB.config._v = now(); touch('config');
+      payTermsPut(mode, rows.filter(r => (r.label || '').trim() || (r.detail || '').trim())
+        .map(r => ({ label: (r.label || '').trim(), detail: (r.detail || '').trim() })));
       closeAll(); render(); toast('Saved — quotes on ' + label.toLowerCase() + ' carry these', 'ok');
     } })
   ], true);
