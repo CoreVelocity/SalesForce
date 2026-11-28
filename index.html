@@ -1,4 +1,4 @@
-<!--corev-build:1.90.0-->
+<!--corev-build:1.94.0-->
 <!DOCTYPE html>
 <html lang="en" data-theme="dark">
 <head>
@@ -2339,7 +2339,7 @@ body.infoprint nav.side,body.infoprint header.top,body.infoprint .infobar{displa
 
 /* Bump VERSION on every build. It shows on the sign-in card, in the sidebar
    and in Settings, so a rep on a stale cached copy is obvious at a glance. */
-const VERSION = '1.93.0';
+const VERSION = '1.94.0';
 const RELEASED = '2026-10-03';
 
 const CFG = {
@@ -23622,9 +23622,29 @@ function viewSettings(root) {
      ? Math.round(CACHE_STATE.bytes * 2 / 1024) + ' KB of the ~5,120 KB this browser allows' +
        (CACHE_STATE.dropped.length ? ' · read fresh each time: ' + CACHE_STATE.dropped.join(', ') : '')
      : 'nothing — it would not fit, so everything is read from the folder on load'],
+   ['This tab is running', 'v' + VERSION],
+   ['Published to the team', PUBLISHED.version ? 'v' + PUBLISHED.version
+     : (/^https?:/.test(location.protocol) ? 'not checked yet' : 'not served from a host')],
    ['Imported from', (DB.meta && DB.meta.source) || '—']
   ].forEach(([k, v]) => { stats.appendChild(el('dt', { text: k })); stats.appendChild(el('dd', { text: String(v) })); });
   c5.body.appendChild(stats);
+  /* The team running an older build than this tab is the state that made
+     the update bar nag about a downgrade. It is worth saying — but here,
+     once, to whoever can publish, rather than over a rep's quote. */
+  /* A file whose first line disagrees with its own code tells every tab
+     that loads it the wrong version. Loud, because it makes the update
+     check lie to everybody. */
+  if (PUBLISHED.mismatch) c5.body.appendChild(el('p', { class: 'sub',
+    style: 'margin:var(--sp-3) 0 0;line-height:1.6;color:var(--critical-ink);' +
+      'background:var(--critical-bg);padding:var(--sp-2) var(--sp-3);border-radius:var(--r-sm)',
+    html: `<b>This file is mislabelled.</b> The code is <b>v${esc(VERSION)}</b> but the build marker on ` +
+      `its first line says <b>v${esc(PUBLISHED.marker)}</b>, so every tab that loads it is told the wrong ` +
+      `version and the update prompt is nonsense. The marker is the comment on line one of the HTML.` }));
+  if (PUBLISHED.behind) c5.body.appendChild(el('p', { class: 'sub',
+    style: 'margin:var(--sp-3) 0 0;line-height:1.6;color:var(--warning)',
+    html: `This tab is on <b>v${esc(VERSION)}</b> but the copy everyone else loads is still ` +
+      `<b>v${esc(PUBLISHED.version)}</b>. Until the newer file is published, the team is running the ` +
+      `older build — and an old tab can undo settings this one writes. Publish it and the difference goes.` }));
   if (SYNC.err) c5.body.appendChild(el('p', { style: 'color:var(--critical-ink);font-size:var(--fs-sm);line-height:1.5', text: SYNC.err }));
   const bts = el('div', { style: 'display:flex;gap:var(--sp-2);flex-wrap:wrap;margin-top:var(--sp-3)' });
   bts.appendChild(el('button', { class: 'btn', html: ico('sync',14) + ' Sync now', onclick: () => syncNow({ loud: true }) }));
@@ -27271,6 +27291,55 @@ const authReplyInUrl = () => /[?#].*\b(code|error|state)=/.test(location.href);
    reload rather than forcing it — somebody may be mid-quote.
    ================================================================ */
 let UPDATE_SEEN = null;
+/* WHAT IS PUBLISHED IS NOT ALWAYS WHAT IS NEWER.
+
+   This compared the two versions with !== and offered a reload on any
+   difference — so a tab running a build that has not been published yet
+   was told, over and over, that an OLDER version was "live", with a
+   button that would have thrown the newer code away. The person most
+   likely to be running an unpublished build is the one who builds it,
+   which is why it nagged Ahmed and nobody else.
+
+   Compared as numbers now, part by part, and the bar appears only when
+   the published copy is genuinely ahead. */
+function verCmp(a, b) {
+  const A = String(a || '').split('.').map(n => parseInt(n, 10) || 0);
+  const B = String(b || '').split('.').map(n => parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(A.length, B.length); i++) {
+    const d = (A[i] || 0) - (B[i] || 0);
+    if (d) return d < 0 ? -1 : 1;
+  }
+  return 0;
+}
+/* The other direction is not nothing — it means the team is running an
+   older build than this tab. That is worth knowing, but it is an admin's
+   problem and not a thing to interrupt a rep mid-quote about, so it is
+   recorded here and said once, quietly, in Settings. */
+const PUBLISHED = { version: null, behind: false, at: null, marker: null, mismatch: false };
+/* THE MARKER THAT DRIFTED.
+
+   The version the update check reads is the comment on the first line of
+   this file, and it is not the constant the code runs on. They were kept
+   in step by hand, which means they were not kept in step: a build went
+   out saying 1.94.0 in the code and 1.90.0 on line one, so every tab that
+   loaded it — including the one that had just published it — was told an
+   older version was live and offered a reload that would have changed
+   nothing.
+
+   The comment sits before the doctype, so it is the document's first
+   child node and can be read from here. Read once at startup, and any
+   disagreement is said out loud in Settings rather than being discovered
+   by somebody reloading in a circle. */
+(function () {
+  try {
+    const first = [...document.childNodes].find(n => n.nodeType === 8);
+    const m = first && /corev-build:([0-9.]+)/.exec(first.nodeValue || '');
+    PUBLISHED.marker = m ? m[1] : null;
+    PUBLISHED.mismatch = !!(PUBLISHED.marker && PUBLISHED.marker !== VERSION);
+    if (PUBLISHED.mismatch) console.warn('[corev] build marker ' + PUBLISHED.marker +
+      ' does not match VERSION ' + VERSION + ' — the update check will report nonsense');
+  } catch (e) { /* nothing to compare against; the check below still works */ }
+})();
 async function checkForUpdate() {
   if (UPDATE_SEEN || document.hidden) return;
   if (!/^https?:/.test(location.protocol)) return;   /* a file:// copy has no server to ask */
@@ -27279,7 +27348,12 @@ async function checkForUpdate() {
     const res = await fetch(url, { cache: 'no-store', headers: { Range: 'bytes=0-119' } });
     if (!res.ok && res.status !== 206) return;
     const m = /corev-build:([0-9.]+)/.exec(await res.text());
-    if (!m || m[1] === VERSION) return;
+    if (!m) return;
+    PUBLISHED.version = m[1];
+    PUBLISHED.at = new Date().toISOString();
+    const cmp = verCmp(m[1], VERSION);
+    PUBLISHED.behind = cmp < 0;
+    if (cmp <= 0) return;                 /* same, or this tab is ahead */
     UPDATE_SEEN = m[1];
     showUpdateBar(m[1]);
   } catch (e) { /* offline, or the host will not do ranges — try again later */ }
