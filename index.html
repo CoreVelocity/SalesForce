@@ -2339,7 +2339,7 @@ body.infoprint nav.side,body.infoprint header.top,body.infoprint .infobar{displa
 
 /* Bump VERSION on every build. It shows on the sign-in card, in the sidebar
    and in Settings, so a rep on a stale cached copy is obvious at a glance. */
-const VERSION = '1.95.1';
+const VERSION = '1.95.2';
 const RELEASED = '2026-11-29';
 
 const CFG = {
@@ -16812,8 +16812,11 @@ function leadTimelineOf(l) {
 }
 function leadFormCard(l, mine) {
   const where = { ig: 'Instagram', fb: 'Facebook' }[l.metaPlatform] || l.metaPlatform || '';
+  const webPage = { demo: 'Book a demo (English)', 'demo-ar': 'Book a demo (Arabic)',
+    business: 'Business proposal (English)', 'business-ar': 'Business proposal (Arabic)' }[l.webPage] || l.webPage;
   const c = card('What they told us', l.metaForm
     ? 'From the Meta form “' + l.metaForm + '”' + (where ? ' on ' + where : '')
+    : l.webPage ? 'From the website form “' + webPage + '”' + (l.webCampaign ? ' · campaign ' + l.webCampaign : '')
     : 'Nothing came in from a form — fill it in from the call');
   const save = key => e => {
     l[key] = String(e.target.value || '').trim();
