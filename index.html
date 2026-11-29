@@ -2339,8 +2339,8 @@ body.infoprint nav.side,body.infoprint header.top,body.infoprint .infobar{displa
 
 /* Bump VERSION on every build. It shows on the sign-in card, in the sidebar
    and in Settings, so a rep on a stale cached copy is obvious at a glance. */
-const VERSION = '1.94.0';
-const RELEASED = '2026-10-03';
+const VERSION = '1.95.0';
+const RELEASED = '2026-11-29';
 
 const CFG = {
   version  : VERSION,
@@ -16376,12 +16376,16 @@ function viewLeads(root) {
   if (f.demo === 'free') rows = rows.filter(l => l.demoAsk === 'free');
   if (f.demo === 'paid') rows = rows.filter(l => l.demoAsk === 'paid');
   if (f.demo === 'none') rows = rows.filter(l => !l.demoAsk);
+  if (f.buy === 'none') rows = rows.filter(l => !leadTimelineOf(l));
+  else if (f.buy) rows = rows.filter(l => { const t = leadTimelineOf(l); return !!t && t.id === f.buy; });
+  if (f.area) rows = rows.filter(l => leadAns(l, 'area') === f.area);
   if (f.flag === 'due')       rows = rows.filter(leadIsDue);
   if (f.flag === 'awaiting')  rows = rows.filter(leadAwaiting);
   if (f.flag === 'priority')  rows = rows.filter(l => l.priority);
   if (f.flag === 'cold')      rows = rows.filter(l => l.cold);
   if (f.q) { const q = f.q.toLowerCase();
-    rows = rows.filter(l => [l.name, l.company, l.phone, l.email, l.note, l.source, l.address]
+    rows = rows.filter(l => [l.name, l.company, l.phone, l.email, l.note, l.source, l.address,
+      leadAns(l, 'community'), leadAns(l, 'area'), l.metaCampaign, l.metaAd]
       .some(v => String(v || '').toLowerCase().includes(q))); }
   /* Arriving from a tile on the summary carries that tile's period with it, so
      the number you clicked and the number you land on are the same one. */
@@ -16630,6 +16634,13 @@ function leadFilterBar(f, base, lost, won) {
   pk.appendChild(selectFilter('Demo asked for', f.demo || '',
     [['', 'Any demo ask'], ['free', LEAD_DEMO.free.label], ['paid', LEAD_DEMO.paid.label], ['none', 'Did not ask for one']],
     v => { f.demo = v || null; render(); }, 195));
+  pk.appendChild(selectFilter('Planning to buy', f.buy || '',
+    [['', 'Any buying timeline']].concat(LEAD_TIMELINE.map(t => [t.id, 'Buying: ' + t.label]))
+      .concat([['none', 'Timeline not known']]),
+    v => { f.buy = v || null; render(); }, 200));
+  pk.appendChild(selectFilter('Lives in', f.area || '',
+    [['', 'Any area']].concat(LEAD_AREAS.map(a => [a, a])),
+    v => { f.area = v || null; render(); }, 210));
   if (!lost) pk.appendChild(selectFilter('Flag', f.flag || '',
     [['', 'Any state'], ['due', 'Action due now'], ['awaiting', 'Awaiting a reply'],
      ['priority', 'Priority only'], ['cold', 'Cold only']],
@@ -16680,6 +16691,9 @@ function leadRow(l) {
      onsite demo is a different conversation from a free one at the showroom. */
   if (l.demoAsk) badges.appendChild(el('span', { class: 'bg ' + (l.demoAsk === 'paid' ? 'warn' : 'good'),
     title: leadDemoLabel(l.demoAsk), text: LEAD_DEMO[l.demoAsk].short }));
+  { const tl = leadTimelineOf(l);
+    if (tl) badges.appendChild(el('span', { class: 'bg ' + tl.cls, title: 'Planning to buy: ' + tl.label,
+      text: tl.short })); }
   if (l.cold) badges.appendChild(el('span', { class: 'bg info', text: 'Cold' }));
   if (l.reconnect) badges.appendChild(el('span', { class: 'bg ' + (leadReconnectDue(l) ? 'warn' : ''),
     text: 're-connect ' + fdate(l.reconnectBy) }));
@@ -16746,6 +16760,105 @@ function leadJunkSweep() {
 }
 
 /* ---------------------------------------------------- one lead */
+/* ================================================================
+   WHAT THE FORM TOLD US
+   The qualified Meta forms ask four things before the contact details:
+   where they live, what matters most, when they plan to buy and where they
+   want the demo. The API writes those onto the lead (area, goal,
+   buyTimeline, demoPref, and community once a form asks for it), with the
+   raw answers in metaAnswers and the form, campaign, ad set and ad beside
+   them. A rep can correct or fill any of it after a call - the form is where
+   the conversation starts, not what it is limited to.
+   ================================================================ */
+const LEAD_TIMELINE = [
+  { id: 'now',   label: 'Within 1 month', short: 'buying ≤ 1 mo', cls: 'good' },
+  { id: 'soon',  label: '1–3 months',     short: 'buying 1–3 mo', cls: 'warn' },
+  { id: 'later', label: 'Just exploring', short: 'exploring',        cls: '' }];
+const LEAD_AREAS = ['Dubai villa community', 'Dubai apartment', 'Abu Dhabi', 'Sharjah or Northern Emirates'];
+const LEAD_GOALS = ['Longevity and mobility', 'Strength and body shape', 'Sports performance',
+  'Recovery and back to wellness'];
+const LEAD_DEMO_PREF = ['Dubai showroom (Business Bay)', 'Abu Dhabi showroom (The Club)', 'At my home'];
+const LEAD_COMMUNITIES = ['Emirates Hills', 'Palm Jumeirah', 'Jumeirah Bay Island', 'La Mer', 'Al Barari',
+  'Dubai Hills Estate', 'District One (MBR City)', 'Jumeirah Golf Estates', 'Jumeirah Islands', 'Tilal Al Ghaf',
+  'Tilal Al Furjan', 'Murooj Al Furjan', 'Al Furjan', 'Nad Al Sheba', 'The Villa', 'Al Safa', 'Muhaisnah',
+  'Umm Suqeim', 'Jumeirah', 'Al Barsha South', 'Arabian Ranches', 'The Meadows', 'The Lakes',
+  'Downtown Dubai', 'South Ridge', 'Dubai Marina', 'JBR', 'Bluewaters', 'Emaar Beachfront',
+  'Dubai Creek Harbour', 'City Walk', 'DIFC', 'Business Bay',
+  'HIDD Al Saadiyat', 'Saadiyat Beach Villas', 'Saadiyat Lagoons', 'Jawaher Saadiyat', 'Jubail Island',
+  'Nad Al Dhabi', 'Al Bateen', 'Al Raha Beach', 'Al Raha Gardens', 'Hudayriyat Island', 'Al Mushrif',
+  'Al Nahyan', 'Al Karamah', 'Khalifa City A', 'Rabdan', 'Yas Acres', 'West Yas', 'Yas Bay',
+  'Al Reem Island', 'Al Maryah Island',
+  'Masaar (Tilal City)', 'Hayyan', 'Al Zahia', 'Sharjah Garden City', 'Al Hamra Village', 'Mina Al Arab',
+  'Al Marjan Island', 'Al Zorah'];
+const LEAD_ANS_LABEL = { area: 'Area', community: 'Community', goal: 'What matters most',
+  buyTimeline: 'Buying timeline', demoPref: 'Demo preference' };
+/* The field on the lead if a person or the API set it, else the raw form answer. */
+function leadAns(l, key) {
+  if (!l) return '';
+  if (l[key]) return String(l[key]);
+  const a = l.metaAnswers || {};
+  const lab = LEAD_ANS_LABEL[key];
+  return lab && a[lab] ? String(a[lab]) : '';
+}
+function leadTimelineOf(l) {
+  const v = leadAns(l, 'buyTimeline').toLowerCase();
+  if (!v) return null;
+  if (/within\s*1|1\s*month|\bnow\b|immediate|this month/.test(v)) return LEAD_TIMELINE[0];
+  if (/1\s*[–-]\s*3|3\s*months|soon|next quarter/.test(v)) return LEAD_TIMELINE[1];
+  if (/explor|later|not sure|just looking/.test(v)) return LEAD_TIMELINE[2];
+  return null;
+}
+function leadFormCard(l, mine) {
+  const where = { ig: 'Instagram', fb: 'Facebook' }[l.metaPlatform] || l.metaPlatform || '';
+  const c = card('What they told us', l.metaForm
+    ? 'From the Meta form “' + l.metaForm + '”' + (where ? ' on ' + where : '')
+    : 'Nothing came in from a form — fill it in from the call');
+  const save = key => e => {
+    l[key] = String(e.target.value || '').trim();
+    if ((key === 'community' || key === 'area') && !l.region) {
+      const r = leadRegionOf([l.community, l.area].filter(Boolean).join(' '));
+      if (r) { l.region = r; if (!l.assignee) leadAutoAssign(l); }
+    }
+    leadSave(l); render();
+  };
+  const pick = (label, key, opts, hint) => {
+    const cur = leadAns(l, key);
+    const s = el('select', { class: 'inp', disabled: mine ? null : true, onchange: save(key) });
+    s.appendChild(el('option', { value: '', text: 'Not known yet' }));
+    (cur && !opts.includes(cur) ? [cur].concat(opts) : opts)
+      .forEach(o => s.appendChild(el('option', { value: o, text: o, selected: o === cur || null })));
+    return fld(label, s, hint);
+  };
+  const r1 = el('div', { class: 'field-row' });
+  r1.appendChild(pick('Lives in', 'area', LEAD_AREAS));
+  const dl = el('datalist', { id: 'lead-communities' });
+  LEAD_COMMUNITIES.forEach(x => dl.appendChild(el('option', { value: x })));
+  const com = el('input', { class: 'inp', value: leadAns(l, 'community'), disabled: mine ? null : true,
+    placeholder: 'Emirates Hills, Saadiyat, Downtown…', onchange: save('community') });
+  com.setAttribute('list', 'lead-communities');
+  r1.appendChild(fld('Community', com, 'Which villa community or tower — ask on the first call.'));
+  c.body.appendChild(r1);
+  c.body.appendChild(dl);
+  const r2 = el('div', { class: 'field-row' });
+  r2.appendChild(pick('Planning to buy', 'buyTimeline', LEAD_TIMELINE.map(t => t.label),
+    'Within a month is the one to call first.'));
+  r2.appendChild(pick('What matters most', 'goal', LEAD_GOALS));
+  c.body.appendChild(r2);
+  const r3 = el('div', { class: 'field-row' });
+  r3.appendChild(pick('Demo preference', 'demoPref', LEAD_DEMO_PREF));
+  c.body.appendChild(r3);
+  /* anything else the form asked, word for word */
+  const known = new Set(Object.values(LEAD_ANS_LABEL));
+  const extra = Object.keys(l.metaAnswers || {}).filter(k => !known.has(k));
+  if (extra.length) c.body.appendChild(el('div', { class: 'sub', style: 'margin-top:var(--sp-2)',
+    text: extra.map(k => k + ': ' + l.metaAnswers[k]).join(' · ') }));
+  const came = [l.metaCampaign && 'Campaign: ' + l.metaCampaign, l.metaAdset && 'Ad set: ' + l.metaAdset,
+    l.metaAd && 'Ad: ' + l.metaAd, l.metaOrganic ? 'Organic (not from an ad)' : null].filter(Boolean);
+  if (came.length) c.body.appendChild(el('div', { class: 'sub', style: 'margin-top:var(--sp-2)',
+    text: came.join(' · ') }));
+  return c.node;
+}
+
 function leadDetail(root, l) {
   const mine = !isReadOnly() && (leadSeeAll() || String(l.assignee) === currentOwnerId() || String(l.owner) === currentOwnerId());
   root.appendChild(viewHead(null, [
@@ -16813,6 +16926,7 @@ function leadDetail(root, l) {
   if (l.cold) ctl.appendChild(el('span', { class: 'tag info', text: 'Cold' }));
   head.body.appendChild(ctl);
   root.appendChild(head.node);
+  root.appendChild(leadFormCard(l, mine));
   { const rc = refCard(l, 'lead'); if (rc) root.appendChild(rc); }
 
   /* contact details */
@@ -17205,6 +17319,11 @@ function exportLeads(rows) {
     { h: 'Stage', f: l => l.stage }, { h: 'Lost reason', f: l => l.lostReason || '' },
     { h: 'Source', f: l => l.source || '' }, { h: 'Language', f: l => l.language },
     { h: 'Demo asked for', f: l => leadDemoLabel(l.demoAsk) },
+    { h: 'Lives in', f: l => leadAns(l, 'area') }, { h: 'Community', f: l => leadAns(l, 'community') },
+    { h: 'Planning to buy', f: l => leadAns(l, 'buyTimeline') }, { h: 'What matters most', f: l => leadAns(l, 'goal') },
+    { h: 'Demo preference', f: l => leadAns(l, 'demoPref') }, { h: 'Meta form', f: l => l.metaForm || '' },
+    { h: 'Campaign', f: l => l.metaCampaign || '' }, { h: 'Ad set', f: l => l.metaAdset || '' },
+    { h: 'Ad', f: l => l.metaAd || '' },
     { h: 'Preferred model', f: l => l.model || '' },
     { h: 'Priority', f: l => l.priority ? 'yes' : '' },
     { h: 'Added', f: l => String(l.createdAt || '').slice(0, 10) },
@@ -17252,7 +17371,7 @@ function leadBoardCard(l) {
     draggable: isReadOnly() ? null : 'true',
     style: `--stage:${leadStageColor(l.stage)}` });
 
-  const sub = [l.company, l.region || l.emirate].filter(Boolean).join(' · ');
+  const sub = [l.company, leadAns(l, 'community'), l.region || l.emirate].filter(Boolean).join(' · ');
   n.innerHTML =
     `<span class="n" title="${esc(l.name || '')}">${esc(l.name || 'No name')}</span>
      <div class="m">
@@ -17274,6 +17393,9 @@ function leadBoardCard(l) {
   if (l.demoAsk) foot.appendChild(el('span', { class: 'tag', style: 'font-size:9px;padding:1px 6px',
     text: l.demoAsk === 'paid' ? 'on-site' : 'free demo',
     title: l.demoAsk === 'paid' ? 'Asked for the on-site demo (AED 800)' : 'Asked for a free demo' }));
+  { const tl = leadTimelineOf(l);
+    if (tl) foot.appendChild(el('span', { class: 'tag ' + tl.cls, style: 'font-size:9px;padding:1px 6px',
+      text: tl.short, title: 'Planning to buy: ' + tl.label })); }
   if (l.priority) foot.appendChild(el('span', { class: 'tag', style: 'font-size:9px;padding:1px 6px',
     text: 'priority' }));
   if (due) foot.appendChild(el('span', { class: 'tag bad', style: 'font-size:9px;padding:1px 6px',
