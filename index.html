@@ -2339,7 +2339,7 @@ body.infoprint nav.side,body.infoprint header.top,body.infoprint .infobar{displa
 
 /* Bump VERSION on every build. It shows on the sign-in card, in the sidebar
    and in Settings, so a rep on a stale cached copy is obvious at a glance. */
-const VERSION = '1.95.0';
+const VERSION = '1.95.1';
 const RELEASED = '2026-11-29';
 
 const CFG = {
@@ -16771,9 +16771,10 @@ function leadJunkSweep() {
    the conversation starts, not what it is limited to.
    ================================================================ */
 const LEAD_TIMELINE = [
-  { id: 'now',   label: 'Within 1 month', short: 'buying ≤ 1 mo', cls: 'good' },
-  { id: 'soon',  label: '1–3 months',     short: 'buying 1–3 mo', cls: 'warn' },
-  { id: 'later', label: 'Just exploring', short: 'exploring',        cls: '' }];
+  { id: 'now',   label: 'Immediately',     short: 'buying now',     cls: 'good' },
+  { id: 'm1',    label: 'Within 1 month',  short: 'buying ≤ 1 mo',  cls: 'good' },
+  { id: 'soon',  label: 'Within 3 months', short: 'buying ≤ 3 mo',  cls: 'warn' },
+  { id: 'later', label: 'Just exploring',  short: 'exploring',      cls: '' }];
 const LEAD_AREAS = ['Dubai villa community', 'Dubai apartment', 'Abu Dhabi', 'Sharjah or Northern Emirates'];
 const LEAD_GOALS = ['Longevity and mobility', 'Strength and body shape', 'Sports performance',
   'Recovery and back to wellness'];
@@ -16803,9 +16804,10 @@ function leadAns(l, key) {
 function leadTimelineOf(l) {
   const v = leadAns(l, 'buyTimeline').toLowerCase();
   if (!v) return null;
-  if (/within\s*1|1\s*month|\bnow\b|immediate|this month/.test(v)) return LEAD_TIMELINE[0];
-  if (/1\s*[–-]\s*3|3\s*months|soon|next quarter/.test(v)) return LEAD_TIMELINE[1];
-  if (/explor|later|not sure|just looking/.test(v)) return LEAD_TIMELINE[2];
+  if (/immediate|\bnow\b|right away|asap|فور/.test(v)) return LEAD_TIMELINE[0];
+  if (/within\s*1\b|1\s*month|this month|خلال شهر/.test(v)) return LEAD_TIMELINE[1];
+  if (/1\s*[–-]\s*3|3\s*months|soon|next quarter|3 أشهر/.test(v)) return LEAD_TIMELINE[2];
+  if (/explor|later|not sure|just looking|أستكشف/.test(v)) return LEAD_TIMELINE[3];
   return null;
 }
 function leadFormCard(l, mine) {
@@ -16841,7 +16843,7 @@ function leadFormCard(l, mine) {
   c.body.appendChild(dl);
   const r2 = el('div', { class: 'field-row' });
   r2.appendChild(pick('Planning to buy', 'buyTimeline', LEAD_TIMELINE.map(t => t.label),
-    'Within a month is the one to call first.'));
+    'Immediately and within a month are the ones to call first.'));
   r2.appendChild(pick('What matters most', 'goal', LEAD_GOALS));
   c.body.appendChild(r2);
   const r3 = el('div', { class: 'field-row' });
