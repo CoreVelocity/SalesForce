@@ -1,4 +1,4 @@
-<!--corev-build:1.94.0-->
+<!--corev-build:1.95.0-->
 <!DOCTYPE html>
 <html lang="en" data-theme="dark">
 <head>
@@ -2339,8 +2339,8 @@ body.infoprint nav.side,body.infoprint header.top,body.infoprint .infobar{displa
 
 /* Bump VERSION on every build. It shows on the sign-in card, in the sidebar
    and in Settings, so a rep on a stale cached copy is obvious at a glance. */
-const VERSION = '1.95.2';
-const RELEASED = '2026-11-29';
+const VERSION = '1.95.0';
+const RELEASED = '2026-10-03';
 
 const CFG = {
   version  : VERSION,
@@ -16376,16 +16376,12 @@ function viewLeads(root) {
   if (f.demo === 'free') rows = rows.filter(l => l.demoAsk === 'free');
   if (f.demo === 'paid') rows = rows.filter(l => l.demoAsk === 'paid');
   if (f.demo === 'none') rows = rows.filter(l => !l.demoAsk);
-  if (f.buy === 'none') rows = rows.filter(l => !leadTimelineOf(l));
-  else if (f.buy) rows = rows.filter(l => { const t = leadTimelineOf(l); return !!t && t.id === f.buy; });
-  if (f.area) rows = rows.filter(l => leadAns(l, 'area') === f.area);
   if (f.flag === 'due')       rows = rows.filter(leadIsDue);
   if (f.flag === 'awaiting')  rows = rows.filter(leadAwaiting);
   if (f.flag === 'priority')  rows = rows.filter(l => l.priority);
   if (f.flag === 'cold')      rows = rows.filter(l => l.cold);
   if (f.q) { const q = f.q.toLowerCase();
-    rows = rows.filter(l => [l.name, l.company, l.phone, l.email, l.note, l.source, l.address,
-      leadAns(l, 'community'), leadAns(l, 'area'), l.metaCampaign, l.metaAd]
+    rows = rows.filter(l => [l.name, l.company, l.phone, l.email, l.note, l.source, l.address]
       .some(v => String(v || '').toLowerCase().includes(q))); }
   /* Arriving from a tile on the summary carries that tile's period with it, so
      the number you clicked and the number you land on are the same one. */
@@ -16634,13 +16630,6 @@ function leadFilterBar(f, base, lost, won) {
   pk.appendChild(selectFilter('Demo asked for', f.demo || '',
     [['', 'Any demo ask'], ['free', LEAD_DEMO.free.label], ['paid', LEAD_DEMO.paid.label], ['none', 'Did not ask for one']],
     v => { f.demo = v || null; render(); }, 195));
-  pk.appendChild(selectFilter('Planning to buy', f.buy || '',
-    [['', 'Any buying timeline']].concat(LEAD_TIMELINE.map(t => [t.id, 'Buying: ' + t.label]))
-      .concat([['none', 'Timeline not known']]),
-    v => { f.buy = v || null; render(); }, 200));
-  pk.appendChild(selectFilter('Lives in', f.area || '',
-    [['', 'Any area']].concat(LEAD_AREAS.map(a => [a, a])),
-    v => { f.area = v || null; render(); }, 210));
   if (!lost) pk.appendChild(selectFilter('Flag', f.flag || '',
     [['', 'Any state'], ['due', 'Action due now'], ['awaiting', 'Awaiting a reply'],
      ['priority', 'Priority only'], ['cold', 'Cold only']],
@@ -16691,9 +16680,6 @@ function leadRow(l) {
      onsite demo is a different conversation from a free one at the showroom. */
   if (l.demoAsk) badges.appendChild(el('span', { class: 'bg ' + (l.demoAsk === 'paid' ? 'warn' : 'good'),
     title: leadDemoLabel(l.demoAsk), text: LEAD_DEMO[l.demoAsk].short }));
-  { const tl = leadTimelineOf(l);
-    if (tl) badges.appendChild(el('span', { class: 'bg ' + tl.cls, title: 'Planning to buy: ' + tl.label,
-      text: tl.short })); }
   if (l.cold) badges.appendChild(el('span', { class: 'bg info', text: 'Cold' }));
   if (l.reconnect) badges.appendChild(el('span', { class: 'bg ' + (leadReconnectDue(l) ? 'warn' : ''),
     text: 're-connect ' + fdate(l.reconnectBy) }));
@@ -16760,110 +16746,6 @@ function leadJunkSweep() {
 }
 
 /* ---------------------------------------------------- one lead */
-/* ================================================================
-   WHAT THE FORM TOLD US
-   The qualified Meta forms ask four things before the contact details:
-   where they live, what matters most, when they plan to buy and where they
-   want the demo. The API writes those onto the lead (area, goal,
-   buyTimeline, demoPref, and community once a form asks for it), with the
-   raw answers in metaAnswers and the form, campaign, ad set and ad beside
-   them. A rep can correct or fill any of it after a call - the form is where
-   the conversation starts, not what it is limited to.
-   ================================================================ */
-const LEAD_TIMELINE = [
-  { id: 'now',   label: 'Immediately',     short: 'buying now',     cls: 'good' },
-  { id: 'm1',    label: 'Within 1 month',  short: 'buying ≤ 1 mo',  cls: 'good' },
-  { id: 'soon',  label: 'Within 3 months', short: 'buying ≤ 3 mo',  cls: 'warn' },
-  { id: 'later', label: 'Just exploring',  short: 'exploring',      cls: '' }];
-const LEAD_AREAS = ['Dubai villa community', 'Dubai apartment', 'Abu Dhabi', 'Sharjah or Northern Emirates'];
-const LEAD_GOALS = ['Longevity and mobility', 'Strength and body shape', 'Sports performance',
-  'Recovery and back to wellness'];
-const LEAD_DEMO_PREF = ['Dubai showroom (Business Bay)', 'Abu Dhabi showroom (The Club)', 'At my home'];
-const LEAD_COMMUNITIES = ['Emirates Hills', 'Palm Jumeirah', 'Jumeirah Bay Island', 'La Mer', 'Al Barari',
-  'Dubai Hills Estate', 'District One (MBR City)', 'Jumeirah Golf Estates', 'Jumeirah Islands', 'Tilal Al Ghaf',
-  'Tilal Al Furjan', 'Murooj Al Furjan', 'Al Furjan', 'Nad Al Sheba', 'The Villa', 'Al Safa', 'Muhaisnah',
-  'Umm Suqeim', 'Jumeirah', 'Al Barsha South', 'Arabian Ranches', 'The Meadows', 'The Lakes',
-  'Downtown Dubai', 'South Ridge', 'Dubai Marina', 'JBR', 'Bluewaters', 'Emaar Beachfront',
-  'Dubai Creek Harbour', 'City Walk', 'DIFC', 'Business Bay',
-  'HIDD Al Saadiyat', 'Saadiyat Beach Villas', 'Saadiyat Lagoons', 'Jawaher Saadiyat', 'Jubail Island',
-  'Nad Al Dhabi', 'Al Bateen', 'Al Raha Beach', 'Al Raha Gardens', 'Hudayriyat Island', 'Al Mushrif',
-  'Al Nahyan', 'Al Karamah', 'Khalifa City A', 'Rabdan', 'Yas Acres', 'West Yas', 'Yas Bay',
-  'Al Reem Island', 'Al Maryah Island',
-  'Masaar (Tilal City)', 'Hayyan', 'Al Zahia', 'Sharjah Garden City', 'Al Hamra Village', 'Mina Al Arab',
-  'Al Marjan Island', 'Al Zorah'];
-const LEAD_ANS_LABEL = { area: 'Area', community: 'Community', goal: 'What matters most',
-  buyTimeline: 'Buying timeline', demoPref: 'Demo preference' };
-/* The field on the lead if a person or the API set it, else the raw form answer. */
-function leadAns(l, key) {
-  if (!l) return '';
-  if (l[key]) return String(l[key]);
-  const a = l.metaAnswers || {};
-  const lab = LEAD_ANS_LABEL[key];
-  return lab && a[lab] ? String(a[lab]) : '';
-}
-function leadTimelineOf(l) {
-  const v = leadAns(l, 'buyTimeline').toLowerCase();
-  if (!v) return null;
-  if (/immediate|\bnow\b|right away|asap|فور/.test(v)) return LEAD_TIMELINE[0];
-  if (/within\s*1\b|1\s*month|this month|خلال شهر/.test(v)) return LEAD_TIMELINE[1];
-  if (/1\s*[–-]\s*3|3\s*months|soon|next quarter|3 أشهر/.test(v)) return LEAD_TIMELINE[2];
-  if (/explor|later|not sure|just looking|أستكشف/.test(v)) return LEAD_TIMELINE[3];
-  return null;
-}
-function leadFormCard(l, mine) {
-  const where = { ig: 'Instagram', fb: 'Facebook' }[l.metaPlatform] || l.metaPlatform || '';
-  const webPage = { demo: 'Book a demo (English)', 'demo-ar': 'Book a demo (Arabic)',
-    business: 'Business proposal (English)', 'business-ar': 'Business proposal (Arabic)' }[l.webPage] || l.webPage;
-  const c = card('What they told us', l.metaForm
-    ? 'From the Meta form “' + l.metaForm + '”' + (where ? ' on ' + where : '')
-    : l.webPage ? 'From the website form “' + webPage + '”' + (l.webCampaign ? ' · campaign ' + l.webCampaign : '')
-    : 'Nothing came in from a form — fill it in from the call');
-  const save = key => e => {
-    l[key] = String(e.target.value || '').trim();
-    if ((key === 'community' || key === 'area') && !l.region) {
-      const r = leadRegionOf([l.community, l.area].filter(Boolean).join(' '));
-      if (r) { l.region = r; if (!l.assignee) leadAutoAssign(l); }
-    }
-    leadSave(l); render();
-  };
-  const pick = (label, key, opts, hint) => {
-    const cur = leadAns(l, key);
-    const s = el('select', { class: 'inp', disabled: mine ? null : true, onchange: save(key) });
-    s.appendChild(el('option', { value: '', text: 'Not known yet' }));
-    (cur && !opts.includes(cur) ? [cur].concat(opts) : opts)
-      .forEach(o => s.appendChild(el('option', { value: o, text: o, selected: o === cur || null })));
-    return fld(label, s, hint);
-  };
-  const r1 = el('div', { class: 'field-row' });
-  r1.appendChild(pick('Lives in', 'area', LEAD_AREAS));
-  const dl = el('datalist', { id: 'lead-communities' });
-  LEAD_COMMUNITIES.forEach(x => dl.appendChild(el('option', { value: x })));
-  const com = el('input', { class: 'inp', value: leadAns(l, 'community'), disabled: mine ? null : true,
-    placeholder: 'Emirates Hills, Saadiyat, Downtown…', onchange: save('community') });
-  com.setAttribute('list', 'lead-communities');
-  r1.appendChild(fld('Community', com, 'Which villa community or tower — ask on the first call.'));
-  c.body.appendChild(r1);
-  c.body.appendChild(dl);
-  const r2 = el('div', { class: 'field-row' });
-  r2.appendChild(pick('Planning to buy', 'buyTimeline', LEAD_TIMELINE.map(t => t.label),
-    'Immediately and within a month are the ones to call first.'));
-  r2.appendChild(pick('What matters most', 'goal', LEAD_GOALS));
-  c.body.appendChild(r2);
-  const r3 = el('div', { class: 'field-row' });
-  r3.appendChild(pick('Demo preference', 'demoPref', LEAD_DEMO_PREF));
-  c.body.appendChild(r3);
-  /* anything else the form asked, word for word */
-  const known = new Set(Object.values(LEAD_ANS_LABEL));
-  const extra = Object.keys(l.metaAnswers || {}).filter(k => !known.has(k));
-  if (extra.length) c.body.appendChild(el('div', { class: 'sub', style: 'margin-top:var(--sp-2)',
-    text: extra.map(k => k + ': ' + l.metaAnswers[k]).join(' · ') }));
-  const came = [l.metaCampaign && 'Campaign: ' + l.metaCampaign, l.metaAdset && 'Ad set: ' + l.metaAdset,
-    l.metaAd && 'Ad: ' + l.metaAd, l.metaOrganic ? 'Organic (not from an ad)' : null].filter(Boolean);
-  if (came.length) c.body.appendChild(el('div', { class: 'sub', style: 'margin-top:var(--sp-2)',
-    text: came.join(' · ') }));
-  return c.node;
-}
-
 function leadDetail(root, l) {
   const mine = !isReadOnly() && (leadSeeAll() || String(l.assignee) === currentOwnerId() || String(l.owner) === currentOwnerId());
   root.appendChild(viewHead(null, [
@@ -16931,7 +16813,6 @@ function leadDetail(root, l) {
   if (l.cold) ctl.appendChild(el('span', { class: 'tag info', text: 'Cold' }));
   head.body.appendChild(ctl);
   root.appendChild(head.node);
-  root.appendChild(leadFormCard(l, mine));
   { const rc = refCard(l, 'lead'); if (rc) root.appendChild(rc); }
 
   /* contact details */
@@ -17324,11 +17205,6 @@ function exportLeads(rows) {
     { h: 'Stage', f: l => l.stage }, { h: 'Lost reason', f: l => l.lostReason || '' },
     { h: 'Source', f: l => l.source || '' }, { h: 'Language', f: l => l.language },
     { h: 'Demo asked for', f: l => leadDemoLabel(l.demoAsk) },
-    { h: 'Lives in', f: l => leadAns(l, 'area') }, { h: 'Community', f: l => leadAns(l, 'community') },
-    { h: 'Planning to buy', f: l => leadAns(l, 'buyTimeline') }, { h: 'What matters most', f: l => leadAns(l, 'goal') },
-    { h: 'Demo preference', f: l => leadAns(l, 'demoPref') }, { h: 'Meta form', f: l => l.metaForm || '' },
-    { h: 'Campaign', f: l => l.metaCampaign || '' }, { h: 'Ad set', f: l => l.metaAdset || '' },
-    { h: 'Ad', f: l => l.metaAd || '' },
     { h: 'Preferred model', f: l => l.model || '' },
     { h: 'Priority', f: l => l.priority ? 'yes' : '' },
     { h: 'Added', f: l => String(l.createdAt || '').slice(0, 10) },
@@ -17376,7 +17252,7 @@ function leadBoardCard(l) {
     draggable: isReadOnly() ? null : 'true',
     style: `--stage:${leadStageColor(l.stage)}` });
 
-  const sub = [l.company, leadAns(l, 'community'), l.region || l.emirate].filter(Boolean).join(' · ');
+  const sub = [l.company, l.region || l.emirate].filter(Boolean).join(' · ');
   n.innerHTML =
     `<span class="n" title="${esc(l.name || '')}">${esc(l.name || 'No name')}</span>
      <div class="m">
@@ -17398,9 +17274,6 @@ function leadBoardCard(l) {
   if (l.demoAsk) foot.appendChild(el('span', { class: 'tag', style: 'font-size:9px;padding:1px 6px',
     text: l.demoAsk === 'paid' ? 'on-site' : 'free demo',
     title: l.demoAsk === 'paid' ? 'Asked for the on-site demo (AED 800)' : 'Asked for a free demo' }));
-  { const tl = leadTimelineOf(l);
-    if (tl) foot.appendChild(el('span', { class: 'tag ' + tl.cls, style: 'font-size:9px;padding:1px 6px',
-      text: tl.short, title: 'Planning to buy: ' + tl.label })); }
   if (l.priority) foot.appendChild(el('span', { class: 'tag', style: 'font-size:9px;padding:1px 6px',
     text: 'priority' }));
   if (due) foot.appendChild(el('span', { class: 'tag bad', style: 'font-size:9px;padding:1px 6px',
@@ -20413,13 +20286,131 @@ const billDue  = q => q2(Math.max(0, (Number(q.total) || 0) - billPaid(q)));
    letterhead, who it is for, the lines, the totals, the bank — is written
    once; what differs is what the law requires of each.
    ================================================================ */
+/* ================================================================
+   INVOICING ONE STAGE OF AN ORDER
+
+   An order on a payment schedule is not paid once. The customer pays a
+   deposit to start it and the rest on delivery, and each of those is its
+   own tax invoice: the VAT on a 30% deposit is owed from the date of that
+   invoice, not from the date of the whole order.
+
+   So a tax invoice on a quote with more than one milestone asks which
+   milestone it is for. The products are listed as they were sold, at the
+   prices that were agreed — a customer reading it has to recognise their
+   own order — and the amount due is that milestone's share, stated as a
+   share so the two cannot be mistaken for each other.
+
+   WHAT IS STORED, AND WHY IT IS STORED RATHER THAN WORKED OUT AGAIN.
+
+   The figures are written onto the document when it is issued and never
+   recalculated. A tax invoice is a statement about one moment; if
+   somebody edits the quote next week — a line added, a discount changed —
+   an invoice already in a customer's hands must not quietly become a
+   statement about a different amount.
+   ================================================================ */
+
+/* WHAT THE QUOTE SAID AT THE MOMENT THIS WAS ISSUED.
+
+   Copied onto the document rather than referred to, because a quote keeps
+   being edited and a document that has gone to a customer must not. Only
+   what the document prints is copied — the lines, the money, who it was
+   billed to and the schedule — so it is a few hundred bytes, not a second
+   copy of the quote. */
+function billSnapshot(q) {
+  return {
+    items: (q.items || []).map(it => ({ sku: it.sku || '', desc: it.desc || '',
+      qty: Number(it.qty) || 0, unitPrice: Number(it.unitPrice) || 0 })),
+    subtotal: q.subtotal, discount: q.discount, vatRate: q.vatRate,
+    vatAmount: q.vatAmount, total: q.total,
+    schedule: (q.schedule || []).map(s => ({ pct: s.pct, when: s.when || '' })),
+    buyer: Object.assign({}, q.buyer || {}),
+    sender: Object.assign({}, q.sender || {}),
+    bank: Object.assign({}, q.bank || {}),
+    companyId: q.companyId || '', companyName: q.companyName || '',
+    name: q.name || '', ref: q.ref || '', destination: q.destination || '',
+    international: !!q.international, payBank: q.payBank !== false,
+    /* and what had been received by then, so a receipt's balance is the
+       balance it was issued with */
+    paidToDate: billPaid(q), dueAfter: billDue(q)
+  };
+}
+
+/* The schedule rows carry no identity of their own, so one is given when
+   it is first invoiced — and written back to the quote, so "which of
+   these has been invoiced" survives the row being reordered. */
+function stageRows(q) {
+  return ((q && q.schedule) || []).map((s, i) => Object.assign({ i }, s));
+}
+const stageIsSplit = q => stageRows(q).length > 1;
+function stageKeyFor(q, i) {
+  const rows = (q.schedule || []);
+  if (!rows[i]) return null;
+  if (!rows[i].key) { rows[i].key = uid('S'); quoteSave(q); }
+  return rows[i].key;
+}
+
+/* The arithmetic. The percentage applies to the NET — what is left after
+   the discount — and the VAT follows it, so the stages add back up to the
+   order total instead of drifting a few dirhams apart from it. */
+function stageAmounts(q, pct, grossOverride) {
+  const net0 = q2(Math.max(0, (q.subtotal || 0) - (q.discount || 0)));
+  const rate = Number(q.vatRate) || 0;
+  if (grossOverride != null && grossOverride !== '') {
+    /* The rep types what the customer actually transfers, which includes
+       the VAT — so it is worked backwards out of that, not added to it. */
+    const gross = q2(Math.max(0, Number(grossOverride) || 0));
+    const net = q2(gross / (1 + rate / 100));
+    return { pct: net0 ? q2(net / net0 * 100) : 0, net, vat: q2(gross - net), gross, custom: true };
+  }
+  const p = Math.max(0, Number(pct) || 0);
+  const net = q2(net0 * p / 100);
+  const vat = q2(net * rate / 100);
+  return { pct: p, net, vat, gross: q2(net + vat), custom: false };
+}
+
+/* What has already been billed on this order, and what is left. Only tax
+   invoices count: a proforma is a request, not a charge. */
+const stageInvoices = q => billDocs(q).filter(d => d.kind === 'invoice');
+const stageBilled = q => q2(stageInvoices(q)
+  .reduce((a, d) => a + (d.stage ? Number(d.stage.gross) || 0 : Number(q.total) || 0), 0));
+const stageLeft = q => q2(Math.max(0, (Number(q.total) || 0) - stageBilled(q)));
+const stageDone = (q, key) => stageInvoices(q).some(d => d.stage && d.stage.key === key);
+
+/* The figures a stage picker shows for one row, including the thing that
+   matters most on the last one: bill the remainder, not the percentage,
+   so rounding across the stages cannot leave a few dirhams unbilled. */
+function stageOffer(q, row) {
+  const key = (q.schedule || [])[row.i] && (q.schedule || [])[row.i].key;
+  const byPct = stageAmounts(q, row.pct);
+  const left = stageLeft(q);
+  const isLast = row.i === stageRows(q).length - 1;
+  const suggest = isLast && left > 0 && Math.abs(left - byPct.gross) < Math.max(5, byPct.gross * 0.02)
+    ? left : byPct.gross;
+  return { key, row, invoiced: !!(key && stageDone(q, key)),
+    pct: row.pct, when: row.when || '', gross: byPct.gross, suggest: q2(suggest) };
+}
+
 function billDocHTML(q, doc) {
+  /* A DOCUMENT IS A STATEMENT ABOUT ONE MOMENT.
+
+     The stage figures were frozen when it was issued, but everything
+     around them — the lines, the order totals, who it was billed to —
+     was still being read from the live quote. Edit the quote a week
+     later and an invoice already in a customer's hands quietly showed
+     new prices beside an old amount due, and stopped adding up.
+
+     So the whole document is frozen, not half of it. `snap` is what the
+     quote said at the moment this was issued; anything issued before
+     that existed falls back to the quote, which is what it always did. */
+  const Q = doc.snap ? Object.assign({}, q, doc.snap) : q;
+  const paidThen = doc.snap && doc.snap.paidToDate != null ? doc.snap.paidToDate : paidThen;
+  const dueThen  = doc.snap && doc.snap.dueAfter   != null ? doc.snap.dueAfter   : dueThen;
   const K = BILL_KINDS[doc.kind] || BILL_KINDS.proforma;
-  const M = n => qMoney(n, q);
+  const M = n => qMoney(n, Q);
   const S = quoteSeller();
-  const B = Object.assign({}, quoteBank(), q.bank || {});
-  const co = q.companyId ? getCo(q.companyId) : null;
-  const coName = (co && co.name) || q.companyName || '';
+  const B = Object.assign({}, quoteBank(), Q.bank || {});
+  const co = Q.companyId ? getCo(Q.companyId) : null;
+  const coName = (co && co.name) || Q.companyName || '';
   const isTax = doc.kind === 'invoice';
   const isRcpt = doc.kind === 'receipt';
   /* The receipt block below is built whatever the kind is — a template
@@ -20427,13 +20418,13 @@ function billDocHTML(q, doc) {
   const pay = (isRcpt && billPays(q).find(p => p.key === doc.paymentKey)) || {};
 
   const partyBlock =
-    `<h5>${esc(coName || q.buyer.name || '—')}</h5>` +
-    (coName && q.buyer.name ? `<div><strong>${esc(q.buyer.name)}</strong></div>` : '') +
-    (q.buyer.address ? `<div class="qp-muted">${esc(q.buyer.address)}</div>` : '') +
-    (q.buyer.email ? `<div class="qp-muted">${esc(q.buyer.email)}</div>` : '') +
-    (q.buyer.phone ? `<div class="qp-muted">${esc(q.buyer.phone)}</div>` : '') +
-    (q.buyer.vat ? `<div class="qp-muted">VAT ID: ${esc(q.buyer.vat)}</div>` : '') +
-    `<div class="qp-muted">${esc(q.destination || 'United Arab Emirates')}</div>`;
+    `<h5>${esc(coName || Q.buyer.name || '—')}</h5>` +
+    (coName && Q.buyer.name ? `<div><strong>${esc(Q.buyer.name)}</strong></div>` : '') +
+    (Q.buyer.address ? `<div class="qp-muted">${esc(Q.buyer.address)}</div>` : '') +
+    (Q.buyer.email ? `<div class="qp-muted">${esc(Q.buyer.email)}</div>` : '') +
+    (Q.buyer.phone ? `<div class="qp-muted">${esc(Q.buyer.phone)}</div>` : '') +
+    (Q.buyer.vat ? `<div class="qp-muted">VAT ID: ${esc(Q.buyer.vat)}</div>` : '') +
+    `<div class="qp-muted">${esc(Q.destination || 'United Arab Emirates')}</div>`;
 
   const sellerBlock =
     `<h5>${esc(S.name)}</h5>` +
@@ -20442,27 +20433,27 @@ function billDocHTML(q, doc) {
        and the word INVOICE is a tax invoice however it is titled. */
     (isTax ? `<div class="qp-muted"><strong>TRN: ${esc(S.vat)}</strong></div>` : '') +
     S.addrLines.map(l => `<div class="qp-muted">${esc(l)}</div>`).join('') +
-    `<div class="qp-muted">${esc(q.sender.email || 'info@core-velocity.com')}</div>` +
+    `<div class="qp-muted">${esc(Q.sender.email || 'info@core-velocity.com')}</div>` +
     /* '+971' is the placeholder a new person starts with, not a number. */
-    (String(q.sender.phone || '').replace(/\D/g, '').length > 6
-      ? `<div class="qp-muted">${esc(q.sender.phone)}</div>` : '');
+    (String(Q.sender.phone || '').replace(/\D/g, '').length > 6
+      ? `<div class="qp-muted">${esc(Q.sender.phone)}</div>` : '');
 
   const metaRows = [
     [K.short + ' no.', billRef(doc)],
     [isRcpt ? 'Receipt date' : (isTax ? 'Invoice date' : 'Issued'), qDate(doc.date)],
     isRcpt ? null : [isTax ? 'Due date' : 'Valid until', qDate(doc.dueDate)],
     isTax ? ['Terms', doc.terms || 'Due on receipt'] : null,
-    ['Our reference', q.ref || ''],
+    ['Our reference', Q.ref || ''],
     /* The deal's name is never printed. It is what WE call the opportunity,
        and reps put things in it that are not for a buyer to read. */
-    q.buyer.po ? ['Your LPO', q.buyer.po] : null
+    Q.buyer.po ? ['Your LPO', Q.buyer.po] : null
   ].filter(Boolean);
   const metaBlock = `<div class="qp-bank-grid">` + metaRows.map(([k, v]) =>
     `<div class="qp-pt"><span class="qp-muted">${esc(k)}:</span> <strong>${esc(v)}</strong></div>`).join('') + `</div>`;
 
   /* ---- the lines. A receipt is not a list of goods, it is one payment,
           so it shows that instead of the whole order again. ---- */
-  const taxLabel = (q.vatRate || 0) > 0 ? `Standard ${q.vatRate}%` : 'Zero rated';
+  const taxLabel = (Q.vatRate || 0) > 0 ? `Standard ${Q.vatRate}%` : 'Zero rated';
   const itemRow = (it, i) => `<div style="display:flex;border-bottom:1px solid #eef2f7;page-break-inside:avoid;break-inside:avoid">` +
     `<div style="width:5%;padding:9px 6px;font-size:11px;color:#64748b">${i + 1}</div>` +
     `<div style="width:${isTax ? 45 : 49}%;padding:9px 10px;font-size:12px;overflow-wrap:anywhere"><div class="qp-item-sku">${esc(it.sku || '')}</div>${esc(it.desc || '')}</div>` +
@@ -20480,7 +20471,7 @@ function billDocHTML(q, doc) {
       `<div style="width:${isTax ? 15 : 21}%;padding:8px 10px;text-align:right">AMOUNT</div>` +
       (isTax ? `<div style="width:10%;padding:8px 6px;text-align:right">TAX</div>` : '') +
     `</div>` +
-    ((q.items || []).length ? (q.items || []).map(itemRow).join('')
+    ((Q.items || []).length ? (Q.items || []).map(itemRow).join('')
       : `<div style="padding:9px 10px;color:#94a3b8;font-size:12px">No line items</div>`) +
   `</div>`;
 
@@ -20489,51 +20480,80 @@ function billDocHTML(q, doc) {
       `<div style="width:58%;padding:8px 10px">RECEIVED FOR</div>` +
       `<div style="width:42%;padding:8px 10px;text-align:right">AMOUNT</div></div>` +
     `<div style="display:flex;border-bottom:1px solid #eef2f7">` +
-      `<div style="width:58%;padding:10px"><div class="qp-item-sku">${esc(q.name || '')}</div>` +
+      `<div style="width:58%;padding:10px"><div class="qp-item-sku">${esc(Q.name || '')}</div>` +
         `<div style="font-size:11.5px;color:#475569">${esc(pay.method || 'Bank transfer')}` +
         (pay.reference ? ` · ref ${esc(pay.reference)}` : '') + `</div></div>` +
       `<div style="width:42%;padding:10px;text-align:right;font-size:15px;font-weight:800">${M(pay.amount || 0)}</div>` +
     `</div></div>`;
 
-  const taxable = q2(Math.max(0, (q.subtotal || 0) - (q.discount || 0)));
+  const taxable = q2(Math.max(0, (Q.subtotal || 0) - (Q.discount || 0)));
   const sumRow = (k, v, cls) => `<div class="qp-srow${cls ? ' ' + cls : ''}"><span>${esc(k)}</span><span>${v}</span></div>`;
+  /* The figures as they were when this was issued, never worked out
+     again: an invoice in somebody's hands must not change meaning
+     because the quote behind it was edited afterwards. */
+  const st = doc.stage || null;
   const totals = isRcpt
     ? `<div class="qp-summary">` +
-        sumRow('Order total', M(q.total)) +
-        sumRow('Received to date', M(billPaid(q))) +
-        sumRow('Balance outstanding', M(billDue(q)), 'qp-sgrand') +
+        sumRow('Order total', M(Q.total)) +
+        sumRow('Received to date', M(paidThen)) +
+        sumRow('Balance outstanding', M(dueThen), 'qp-sgrand') +
+      `</div>`
+    : st
+    /* THE ORDER, THEN THIS STAGE OF IT.
+       The line items above are the whole order at the prices that were
+       agreed, so their total is the order's — and the amount due is a
+       stated share of it. Both figures are on the page, under their own
+       names, because an invoice where the lines do not add up to the
+       total is only safe if it says why. */
+    ? `<div class="qp-summary">` +
+        sumRow('Order subtotal', M(Q.subtotal)) +
+        ((Q.discount || 0) > 0 ? sumRow('Discount', '-' + M(Q.discount)) : '') +
+        sumRow('Order net', M(taxable)) +
+        ((Q.vatRate || 0) > 0 ? sumRow(`VAT @ ${Q.vatRate}%`, M(Q.vatAmount)) : '') +
+        sumRow('Order total', M(Q.total)) +
+        `<div style="border-top:1px solid #e2e8f0;margin:8px 0 6px"></div>` +
+        sumRow(`This invoice — ${esc(String(st.pct))}% of the order`, M(st.net)) +
+        ((Q.vatRate || 0) > 0 ? sumRow(`VAT @ ${Q.vatRate}% on ${M(st.net)}`, M(st.vat))
+                              : sumRow('VAT', 'Zero rated')) +
+        sumRow('Amount due now', M(st.gross), 'qp-sgrand') +
+        (st.billedBefore > 0 ? sumRow('Invoiced earlier on this order', M(st.billedBefore)) : '') +
+        (st.leftAfter > 0 ? sumRow('To be invoiced later', M(st.leftAfter)) : '') +
       `</div>`
     : `<div class="qp-summary">` +
-        sumRow('Subtotal', M(q.subtotal)) +
-        ((q.discount || 0) > 0 ? sumRow('Discount', '-' + M(q.discount)) : '') +
-        ((q.vatRate || 0) > 0 ? sumRow(`VAT @ ${q.vatRate}% on ${M(taxable)}`, M(q.vatAmount))
+        sumRow('Subtotal', M(Q.subtotal)) +
+        ((Q.discount || 0) > 0 ? sumRow('Discount', '-' + M(Q.discount)) : '') +
+        ((Q.vatRate || 0) > 0 ? sumRow(`VAT @ ${Q.vatRate}% on ${M(taxable)}`, M(Q.vatAmount))
                               : sumRow('VAT', 'Zero rated')) +
-        sumRow(isTax ? 'Total due' : 'Amount payable', M(q.total), 'qp-sgrand') +
-        (billPaid(q) > 0 ? sumRow('Less received', '-' + M(billPaid(q))) : '') +
-        (billPaid(q) > 0 ? sumRow('Balance', M(billDue(q)), 'qp-sgrand') : '') +
+        sumRow(isTax ? 'Total due' : 'Amount payable', M(Q.total), 'qp-sgrand') +
+        (paidThen > 0 ? sumRow('Less received', '-' + M(paidThen)) : '') +
+        (paidThen > 0 ? sumRow('Balance', M(dueThen), 'qp-sgrand') : '') +
       `</div>`;
 
-  const schedule = (q.schedule || []).length > 1 && !isRcpt
+  const schedule = (Q.schedule || []).length > 1 && !isRcpt
     ? `<div class="qp-section-h">Payment schedule</div><div class="qp-bank-grid">` +
-      (q.schedule || []).map(s => `<div class="qp-pt">${esc(String(s.pct || 0))}% — ${esc(s.when || '')} · <strong>${M((q.total || 0) * (Number(s.pct) || 0) / 100)}</strong></div>`).join('') +
+      (Q.schedule || []).map(s => `<div class="qp-pt">${esc(String(s.pct || 0))}% — ${esc(s.when || '')} · <strong>${M((Q.total || 0) * (Number(s.pct) || 0) / 100)}</strong></div>`).join('') +
       `</div>` : '';
 
   /* Bank details on a receipt invite a customer to pay what they just paid. */
-  const bank = (q.payBank !== false && !isRcpt)
+  const bank = (Q.payBank !== false && !isRcpt)
     ? `<div class="qp-section-h">Bank details</div><div class="qp-bank-grid">` +
       `<div class="qp-pt">Account name: <strong>${esc(B.customer)}</strong></div>` +
       `<div class="qp-pt">Bank: ${esc(B.bank)}</div>` +
       `<div class="qp-pt">Account no.: ${esc(B.account)}</div>` +
       `<div class="qp-pt">IBAN: <strong>${esc(B.iban)}</strong></div>` +
-      `<div class="qp-pt">Currency: ${esc(B.currency || (q.international ? 'USD' : 'AED'))}</div>` +
+      `<div class="qp-pt">Currency: ${esc(B.currency || (Q.international ? 'USD' : 'AED'))}</div>` +
       `<div class="qp-pt">Dubai, United Arab Emirates</div></div>` : '';
 
   /* The sentence that keeps a proforma a proforma. */
   const standing = doc.kind === 'proforma'
     ? `<div class="qp-accept"><strong>This is a proforma invoice.</strong> It is issued to confirm pricing and to allow payment or a purchase order to be raised. It is not a tax invoice and is not a demand for payment of tax. A tax invoice will be issued on supply of the goods or services shown above.</div>`
     : isTax
-      ? `<div class="qp-accept">This tax invoice is issued under the UAE Federal Decree-Law No. 8 of 2017 on Value Added Tax. Payment is due by ${esc(qDate(doc.dueDate))} — ${esc(doc.payTerms || '100% on invoice')}. Please quote invoice ${esc(billRef(doc))} with your transfer.</div>`
-      : `<div class="qp-accept">Received with thanks. ${billDue(q) > 0 ? 'A balance of ' + M(billDue(q)) + ' remains outstanding on this order.' : 'This order is now paid in full.'}</div>`;
+      ? `<div class="qp-accept">This tax invoice is issued under the UAE Federal Decree-Law No. 8 of 2017 on Value Added Tax. ` +
+        (st ? `It covers ${esc(String(st.pct))}% of the order${st.when ? ' (' + esc(st.when) + ')' : ''}; ` +
+              `the balance is invoiced separately as the remaining stages fall due. ` : '') +
+        `Payment is due by ${esc(qDate(doc.dueDate))} — ${esc(doc.payTerms || '100% on invoice')}. ` +
+        `Please quote invoice ${esc(billRef(doc))} with your transfer.</div>`
+      : `<div class="qp-accept">Received with thanks. ${dueThen > 0 ? 'A balance of ' + M(dueThen) + ' remains outstanding on this order.' : 'This order is now paid in full.'}</div>`;
 
   return `<div class="qp-runhead"><img class="qp-logo-img" src="${QUOTE_LOGO_URI}" style="margin:0">` +
       `<div class="qp-runhead-meta">${esc(K.title)} ${esc(billRef(doc))}</div></div>` +
@@ -20545,6 +20565,10 @@ function billDocHTML(q, doc) {
       `<div class="qp-section-h">From</div>${sellerBlock}` +
       `<div class="qp-section-h" style="margin-top:14px">Details</div>${metaBlock}` +
     `</div></div>` +
+    (st ? `<div style="margin:0 0 8px;padding:9px 12px;background:#1e3a8a;color:#fff;border-radius:4px;` +
+        `font-size:12px;line-height:1.5"><b>This invoice is for ${esc(String(st.pct))}% of the order` +
+        `${st.when ? ' — ' + esc(st.when) : ''}.</b> The products below are the whole order at the agreed ` +
+        `prices. The amount due on this invoice is ${M(st.gross)}.</div>` : '') +
     (isRcpt ? receiptBlock : itemsBlock) +
     `<div class="qp-cols" style="margin-top:18px"><div class="qp-col">${bank}${schedule}</div>` +
       `<div class="qp-col">${totals}</div></div>` +
@@ -20554,6 +20578,7 @@ function billDocHTML(q, doc) {
 }
 
 const billFileName = (q, doc) => ((BILL_KINDS[doc.kind] || {}).file || 'Document') + ' ' + billRef(doc) +
+  (doc.stage ? ' (' + doc.stage.pct + ' pct)' : '') +
   ' - ' + String(q.name || 'Quote').replace(/[\\/:*?"<>|]+/g, '-').trim() + '.pdf';
 
 function billDocHost(q, doc) {
@@ -20619,12 +20644,17 @@ async function billIssue(q, kind, fields) {
   const doc = Object.assign({
     key: uid('D'), kind: kind, no: billNextNo(kind), prefix: (billSeries()[kind] || {}).prefix || '',
     date: new Date().toISOString().slice(0, 10),
-    at: new Date().toISOString(), by: myEmail(), byName: me.name || (AUTH.user && AUTH.user.name) || ''
+    at: new Date().toISOString(), by: myEmail(), byName: me.name || (AUTH.user && AUTH.user.name) || '',
+    /* taken from the copy just read, so it is the quote as the folder has
+       it rather than as this browser last saw it */
+    snap: billSnapshot(fresh)
   }, fields || {});
   fresh.docs = billDocs(fresh).concat([doc]);
   quoteSave(fresh);
   if (fresh.dealId) logAct({ dealId: fresh.dealId, ownerId: fresh.ownerId, kind: 'note',
-    html: `${esc(BILL_KINDS[kind].title)} <b>${esc(billRef(doc))}</b> issued on quote ${esc(fresh.ref)} · ${esc(qMoney(kind === 'receipt' ? (doc.amount || 0) : fresh.total, fresh))}` });
+    html: `${esc(BILL_KINDS[kind].title)} <b>${esc(billRef(doc))}</b> issued on quote ${esc(fresh.ref)} · ` +
+      `${esc(qMoney(doc.stage ? doc.stage.gross : (kind === 'receipt' ? (doc.amount || 0) : fresh.total), fresh))}` +
+      (doc.stage ? ` · ${esc(String(doc.stage.pct))}% of the order${doc.stage.when ? ' — ' + esc(doc.stage.when) : ''}` : '') });
   if (SYNC.mode === 'onedrive') { try { await syncNow(); } catch (e) {} }
   return doc;
 }
@@ -20658,33 +20688,110 @@ function billAskInvoice(q) {
   const dDate = el('input', { class: 'inp', type: 'date', value: today });
   const dDue = el('input', { class: 'inp', type: 'date', value: due.toISOString().slice(0, 10) });
   const dTerms = el('input', { class: 'inp', value: 'Due on receipt' });
-  const dPay = el('input', { class: 'inp', value: (q.schedule || []).length > 1 ? 'As per the payment schedule' : '100% on invoice' });
+  const split = stageIsSplit(q);
+  const dPay = el('input', { class: 'inp', value: split ? 'As per the payment schedule' : '100% on invoice' });
+
+  /* ---- which stage of the order this one is for ----
+     Only on an order that is paid in stages. One milestone and there is
+     nothing to choose, so nothing is asked. */
+  let chosen = null;                                  /* null = the whole order */
+  const dAmt = el('input', { class: 'inp', type: 'number', step: 'any', min: '0' });
+  const amtNote = el('div', { class: 'sub', style: 'margin-top:6px;line-height:1.5' });
+  const stageBox = el('div', { class: 'nlist', style: 'margin-bottom:var(--sp-3)' });
+  const paintAmt = () => {
+    const rate = Number(q.vatRate) || 0;
+    const a = stageAmounts(q, chosen ? chosen.pct : 100,
+      dAmt.value === '' ? null : dAmt.value);
+    amtNote.innerHTML = chosen
+      ? `${esc(String(a.pct))}% of the order net · ${esc(qMoney(a.net, q))}` +
+        (rate ? ` + VAT ${esc(qMoney(a.vat, q))}` : ' · zero rated') +
+        ` = <b>${esc(qMoney(a.gross, q))}</b> due on this invoice.`
+      : `The whole order · <b>${esc(qMoney(q.total, q))}</b>.`;
+  };
+  const paintStages = () => {
+    stageBox.innerHTML = '';
+    const billed = stageBilled(q), left = stageLeft(q);
+    if (billed > 0) stageBox.appendChild(el('p', { class: 'sub', style: 'margin:0 0 var(--sp-2);line-height:1.55',
+      text: qMoney(billed, q) + ' of ' + qMoney(q.total, q) + ' has already been invoiced on this order · ' +
+            qMoney(left, q) + ' left.' }));
+    stageRows(q).forEach(row => {
+      const o = stageOffer(q, row);
+      const pick = el('input', { type: 'radio', name: 'billstage',
+        checked: (!chosen && row.i === stageRows(q).findIndex(r => !stageOffer(q, r).invoiced)) ? true : null });
+      const line = el('label', { class: 'qblink', style: 'align-items:flex-start' }, [pick,
+        el('span', { style: 'flex:1;min-width:0' }, [
+          el('b', { text: row.pct + '% — ' + (row.when || 'no date given') }),
+          el('div', { class: 'sub', text: qMoney(o.gross, q) + ' including VAT' +
+            (o.suggest !== o.gross ? ' · ' + qMoney(o.suggest, q) + ' suggested, to clear the rounding' : '') })
+        ]),
+        o.invoiced ? el('span', { class: 'tag warn', text: 'already invoiced' }) : null
+      ].filter(Boolean));
+      pick.addEventListener('change', () => {
+        if (!pick.checked) return;
+        chosen = { i: row.i, pct: row.pct, when: row.when || '' };
+        dAmt.value = String(o.suggest); paintAmt();
+      });
+      if (pick.checked) { chosen = { i: row.i, pct: row.pct, when: row.when || '' };
+        dAmt.value = String(o.suggest); }
+      stageBox.appendChild(line);
+    });
+    /* Still possible to bill the lot — a customer who decides to pay in
+       one go should not need the schedule edited first. */
+    const whole = el('input', { type: 'radio', name: 'billstage' });
+    whole.addEventListener('change', () => { if (whole.checked) { chosen = null; dAmt.value = ''; paintAmt(); } });
+    stageBox.appendChild(el('label', { class: 'qblink' }, [whole,
+      el('span', { style: 'flex:1' }, [el('b', { text: 'The whole order' }),
+        el('div', { class: 'sub', text: qMoney(q.total, q) + ' — ignore the schedule and invoice all of it' })])]));
+    paintAmt();
+  };
+  dAmt.addEventListener('input', paintAmt);
+  if (split) paintStages();
+
   const body = el('div', {}, [
     el('div', { class: 'alert', style: 'margin:0 0 var(--sp-3);border-color:var(--warning)' }, [
       el('span', { class: 'ic', html: ico('warn', 16) }),
       el('div', { style: 'flex:1;line-height:1.55', text:
         'A tax invoice carries the company TRN and the VAT on it is owed from its date, whether or not the customer pays. Issue it on supply, not to chase an order — a proforma does that.' })
     ]),
-    el('div', { class: 'grid2' }, [fld('Invoice date', dDate), fld('Due date', dDue),
+    split ? el('h4', { style: 'margin:0 0 var(--sp-2);font-size:var(--fs-sm)', text: 'Which stage is this invoice for' }) : null,
+    split ? stageBox : null,
+    split ? el('div', { class: 'grid2' }, [fld('Amount due on this invoice, including VAT', dAmt,
+      'Worked out from the stage. Change it if the customer is paying a different figure — the VAT is taken back out of whatever you put here.')]) : null,
+    split ? amtNote : null,
+    el('div', { class: 'grid2', style: 'margin-top:var(--sp-3)' }, [fld('Invoice date', dDate), fld('Due date', dDue),
       fld('Terms', dTerms), fld('Payment terms', dPay)])
-  ]);
+  ].filter(Boolean));
+
+  /* What goes onto the document, frozen at this moment. */
+  const fields = () => {
+    const base = { date: dDate.value, dueDate: dDue.value,
+      terms: dTerms.value.trim(), payTerms: dPay.value.trim() };
+    if (!split || !chosen) return base;
+    const a = stageAmounts(q, chosen.pct, dAmt.value === '' ? null : dAmt.value);
+    if (a.gross <= 0) return null;
+    const billedBefore = stageBilled(q);
+    return Object.assign(base, { stage: {
+      key: stageKeyFor(q, chosen.i), i: chosen.i, when: chosen.when,
+      pct: a.pct, net: a.net, vat: a.vat, gross: a.gross, custom: a.custom,
+      billedBefore: q2(billedBefore),
+      leftAfter: q2(Math.max(0, (Number(q.total) || 0) - billedBefore - a.gross)) } });
+  };
+  const go2 = async after => {
+    const f = fields();
+    if (!f) return toast('That stage comes to nothing — check the amount', 'err');
+    closeAll();
+    const doc = await billIssue(q, 'invoice', f);
+    if (!doc) return;
+    render(); await after(getQuote(q.id) || q, doc);
+  };
+
   modal('Raise a tax invoice — ' + (q.name || ''), body, [
     el('button', { class: 'btn', text: 'Cancel', onclick: closeAll }),
-    q.buyer.email ? el('button', { class: 'btn', html: ico('mail', 14) + ' Issue and email it', onclick: async () => {
-      closeAll();
-      const doc = await billIssue(q, 'invoice', { date: dDate.value, dueDate: dDue.value,
-        terms: dTerms.value.trim(), payTerms: dPay.value.trim() });
-      if (!doc) return;
-      render(); await billEmail(getQuote(q.id) || q, doc);
-    } }) : null,
-    el('button', { class: 'btn primary', html: ico('dl', 14) + ' Issue and download', onclick: async () => {
-      closeAll();
-      const doc = await billIssue(q, 'invoice', { date: dDate.value, dueDate: dDue.value,
-        terms: dTerms.value.trim(), payTerms: dPay.value.trim() });
-      if (!doc) return;
-      render(); await billDownload(getQuote(q.id) || q, doc);
-    } })
-  ].filter(Boolean));
+    q.buyer.email ? el('button', { class: 'btn', html: ico('mail', 14) + ' Issue and email it',
+      onclick: () => go2(billEmail) }) : null,
+    el('button', { class: 'btn primary', html: ico('dl', 14) + ' Issue and download',
+      onclick: () => go2(billDownload) })
+  ].filter(Boolean), true);
 }
 
 /* ---------------------------------------------------- email it */
@@ -20704,12 +20811,15 @@ async function billEmail(q, doc) {
     });
     const cc = [q.sender.email, quoteApprover()].filter(Boolean)
       .filter((x, i, a) => a.indexOf(x) === i && x.toLowerCase() !== to[0].toLowerCase());
-    const amount = doc.kind === 'receipt' ? (doc.amount || 0) : q.total;
+    const amount = doc.kind === 'receipt' ? (doc.amount || 0)
+      : doc.stage ? doc.stage.gross : q.total;
     const line = doc.kind === 'receipt'
       ? `We confirm receipt of <b>${esc(qMoney(amount, q))}</b> against ${esc(q.name)}.` +
         (billDue(q) > 0 ? ` A balance of <b>${esc(qMoney(billDue(q), q))}</b> remains outstanding.` : ' This order is now paid in full.')
       : doc.kind === 'invoice'
-        ? `Please find tax invoice <b>${esc(billRef(doc))}</b> attached, for <b>${esc(qMoney(amount, q))}</b>, due ${esc(qDate(doc.dueDate))}.`
+        ? `Please find tax invoice <b>${esc(billRef(doc))}</b> attached, for <b>${esc(qMoney(amount, q))}</b>, due ${esc(qDate(doc.dueDate))}.` +
+          (doc.stage ? ` This covers <b>${esc(String(doc.stage.pct))}%</b> of the order${doc.stage.when ? ' — ' + esc(doc.stage.when) : ''}` +
+            (doc.stage.leftAfter > 0 ? `; ${esc(qMoney(doc.stage.leftAfter, q))} is invoiced separately as the remaining stages fall due.` : '.') : '')
         : `Please find our proforma invoice <b>${esc(billRef(doc))}</b> attached, for <b>${esc(qMoney(amount, q))}</b>, valid until ${esc(qDate(doc.dueDate))}.`;
     const body = `<div style="font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;font-size:15px;line-height:1.65;color:#11151c;max-width:640px">
       <p>Dear ${esc((q.buyer.name || '').split(' ')[0] || 'Sir/Madam')},</p>
@@ -20817,6 +20927,13 @@ function billCard(q) {
     onclick: () => billAskPayment(q) }));
   c.body.appendChild(acts);
 
+  if (stageIsSplit(q) && stageInvoices(q).length) {
+    const billed = stageBilled(q), left = stageLeft(q);
+    c.body.appendChild(el('p', { class: 'sub', style: 'margin:var(--sp-3) 0 0;line-height:1.55',
+      html: `Invoiced <b>${esc(qMoney(billed, q))}</b> of <b>${esc(qMoney(q.total, q))}</b>` +
+        (left > 0 ? ` · <b>${esc(qMoney(left, q))}</b> still to invoice as the remaining stages fall due.`
+                  : ' · the whole order has been invoiced.') }));
+  }
   if (!billCanInvoice() && billCanProforma(q)) c.body.appendChild(el('p', { class: 'sub',
     style: 'margin:var(--sp-3) 0 0;line-height:1.55',
     text: 'Tax invoices carry the company TRN and are raised by ' + quoteApprover() + '. Send the customer a proforma and ask ' +
@@ -20851,8 +20968,10 @@ function billCard(q) {
       const K = BILL_KINDS[d.kind] || {};
       list.appendChild(el('div', { class: 'brow' }, [
         el('div', { style: 'flex:1;min-width:0' }, [
-          el('b', { text: K.title + ' ' + billRef(d) }),
+          el('b', { text: K.title + ' ' + billRef(d) +
+            (d.stage ? ' · ' + d.stage.pct + '% — ' + qMoney(d.stage.gross, q) : '') }),
           el('div', { class: 'sub', text: [qDate(d.date), 'by ' + (d.byName || d.by || ''),
+            d.stage && d.stage.when ? d.stage.when : null,
             d.sentTo ? 'emailed to ' + d.sentTo : null].filter(Boolean).join(' · ') })
         ]),
         el('button', { class: 'btn sm', html: ico('dl', 13) + ' PDF', onclick: () => billDownload(q, d) }),
