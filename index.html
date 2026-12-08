@@ -1,4 +1,4 @@
-<!--corev-build:1.95.0-->
+<!--corev-build:1.96.0-->
 <!DOCTYPE html>
 <html lang="en" data-theme="dark">
 <head>
@@ -2339,7 +2339,7 @@ body.infoprint nav.side,body.infoprint header.top,body.infoprint .infobar{displa
 
 /* Bump VERSION on every build. It shows on the sign-in card, in the sidebar
    and in Settings, so a rep on a stale cached copy is obvious at a glance. */
-const VERSION = '1.95.0';
+const VERSION = '1.96.0';
 const RELEASED = '2026-10-03';
 
 const CFG = {
@@ -5259,6 +5259,8 @@ const NAV = [
   { id: 'monthly',   label: 'Per Month Commit vs. Forecast', icon: 'cal' },
   { id: 'closing',   label: 'Closing Plans', icon: 'flag',
     count: () => planAttention().length, alert: true },
+  { id: 'collect',   label: 'Collections', icon: 'cal',
+    count: () => collectOverdue().length, alert: true },
   { id: 'forecast',  label: 'Forecast & analytics', icon: 'chart' },
   { g: 'Info' },
   { id: 'rules',     label: 'Deal Rules', icon: 'flag' },
@@ -7764,9 +7766,15 @@ function openDeal(id, tab) {
     { label: 'Contact', count: (d.contactIds || []).length, render: () => dealPeople(d) },
     { label: 'Tasks', count: live('tasks').filter(t => t.dealId === d.id && t.status !== 'done').length, render: () => dealTasks(d) },
     { label: 'Quotes', count: quotesForDeal(d.id).length, render: () => dealQuotes(d) },
+    /* Only where there is money to follow: an open deal with no quote has
+       nothing to say here and an empty tab is worse than no tab. */
+    orderQuote(d) ? { label: 'Money',
+      count: (() => { const s = collectState(d);
+        return s.staged ? s.rows.filter(r => r.settled).length + '/' + s.rows.length : null; })(),
+      render: () => dealMoney(d) } : null,
     { label: 'Attachments', count: attachmentsFor(d.id).length, render: () => dealFiles(d) },
     { label: 'Activity', render: () => dealActivity(d) }
-  ];
+  ].filter(Boolean);
   OPEN.kind = 'deal'; OPEN.id = d.id; OPEN.tab = tab || 'Overview';
   const [bar, body] = tabbed(tabs, tab, lbl => { OPEN.tab = lbl; });
   const foot = el('div', { class: 'foot' });
@@ -20390,6 +20398,146 @@ function stageOffer(q, row) {
     pct: row.pct, when: row.when || '', gross: byPct.gross, suggest: q2(suggest) };
 }
 
+/* ================================================================
+   WHAT WAS SOLD, AND WHAT HAS ACTUALLY ARRIVED
+
+   A deal on a payment schedule closes at its full value — that is what
+   was sold and that is what the forecast and the targets are measured
+   against. But the money arrives in pieces over months, and commission
+   is earned on each piece as it lands, so the two numbers are not the
+   same number and the tool has to hold both.
+
+   This holds the second one. Per deal: booked, invoiced to date,
+   collected to date, outstanding, and each milestone with the date it is
+   expected. Nothing here works out a commission — the rates live in the
+   Finance Suite, and one set of rates in one place is worth more than a
+   second opinion in this one. What this produces is the figure that plan
+   is applied to, and the date it became payable.
+
+   HOW A PAYMENT FINDS ITS MILESTONE.
+
+   A transfer arrives as an amount, not as a labelled instalment. Where
+   the rep has said which milestone it settles, that is used. Where they
+   have not, it is applied to the earliest milestone still owing and then
+   onward — the order money is normally expected in. The allocation is
+   shown rather than assumed, so anybody can see the 50,000 that arrived
+   on Tuesday covered the rest of the deposit and part of the shipment.
+   ================================================================ */
+
+/* The quote that IS the order. A deal can carry several; the one that
+   matters is the one that was accepted, and failing that the newest that
+   got far enough to be sent. */
+function orderQuote(d) {
+  if (!d) return null;
+  const qs = quotesForDeal(d.id);
+  if (!qs.length) return null;
+  const rank = { Booked: 4, Published: 3, Approved: 2, 'Pending Approval': 1 };
+  return qs.slice().sort((a, b) => (rank[b.status] || 0) - (rank[a.status] || 0) ||
+    String(b.createdAt || '').localeCompare(String(a.createdAt || '')))[0];
+}
+const dealIsStaged = d => { const q = orderQuote(d); return !!q && stageIsSplit(q); };
+
+/* ---------------------------------------------------- the milestones
+   Each one with what it is worth, what has been invoiced against it and
+   what has been collected — in the order they fall due. */
+function collectRows(q) {
+  if (!q) return [];
+  const rows = stageRows(q).map(r => {
+    const a = stageAmounts(q, r.pct);
+    const key = ((q.schedule || [])[r.i] || {}).key || null;
+    return { i: r.i, key, pct: r.pct, when: r.when || '', due: (q.schedule || [])[r.i].due || '',
+      amount: a.gross, invoiced: 0, paid: 0, invoicedAt: null, paidAt: null };
+  });
+  /* invoices, by the milestone they were raised for */
+  stageInvoices(q).forEach(doc => {
+    const row = doc.stage ? rows.find(r => r.key && r.key === doc.stage.key) : null;
+    if (row) { row.invoiced = q2(row.invoiced + (Number(doc.stage.gross) || 0));
+      if (!row.invoicedAt || doc.date < row.invoicedAt) row.invoicedAt = doc.date; }
+    else if (!doc.stage) rows.forEach(r => { r.invoiced = q2(r.invoiced + 0); });  /* whole-order invoice: see below */
+  });
+  /* A whole-order invoice covers all of them. */
+  const whole = stageInvoices(q).filter(doc => !doc.stage);
+  if (whole.length) rows.forEach(r => { r.invoiced = r.amount;
+    if (!r.invoicedAt) r.invoicedAt = whole[0].date; });
+
+  /* payments: the ones that name a milestone first, then the rest
+     poured into the earliest still owing */
+  const pays = billPays(q).slice().sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
+  const loose = [];
+  pays.forEach(p => {
+    const row = p.stageKey ? rows.find(r => r.key === p.stageKey) : null;
+    if (row) { row.paid = q2(row.paid + (Number(p.amount) || 0));
+      if (!row.paidAt || p.date > row.paidAt) row.paidAt = p.date; }
+    else loose.push(p);
+  });
+  loose.forEach(p => {
+    let left = Number(p.amount) || 0;
+    for (const r of rows) {
+      if (left <= 0) break;
+      const owing = q2(r.amount - r.paid);
+      if (owing <= 0) continue;
+      const take = Math.min(owing, left);
+      r.paid = q2(r.paid + take); left = q2(left - take);
+      if (!r.paidAt || p.date > r.paidAt) r.paidAt = p.date;
+    }
+    /* More money than the order is worth is not an allocation problem,
+       it is a figure somebody should look at — so it is left over and
+       reported rather than quietly absorbed. */
+    if (left > 0) rows.over = q2((rows.over || 0) + left);
+  });
+  rows.forEach(r => {
+    r.outstanding = q2(Math.max(0, r.amount - r.paid));
+    r.settled = r.outstanding <= 0;
+    r.late = !r.settled && !!r.due && r.due < TODAY();
+    r.daysLate = r.late ? Math.round((Date.parse(TODAY()) - Date.parse(r.due)) / 864e5) : 0;
+  });
+  return rows;
+}
+
+/* The deal's money, in one object — what every screen below reads. */
+function collectState(d) {
+  const q = orderQuote(d);
+  const rows = collectRows(q);
+  const booked = q ? (Number(q.total) || 0) : (Number(d && d.amount) || 0);
+  const invoiced = q ? stageBilled(q) : 0;
+  const collected = q ? billPaid(q) : 0;
+  const nextDue = rows.filter(r => !r.settled).sort((a, b) =>
+    String(a.due || '9999').localeCompare(String(b.due || '9999')))[0] || null;
+  return { quote: q, rows, booked: q2(booked), invoiced: q2(invoiced), collected: q2(collected),
+    outstanding: q2(Math.max(0, booked - collected)),
+    uninvoiced: q2(Math.max(0, booked - invoiced)),
+    overpaid: q2(rows.over || 0),
+    late: rows.filter(r => r.late), nextDue,
+    staged: !!q && stageIsSplit(q) };
+}
+
+/* ---------------------------------------------------- across the book
+   Every won deal that still owes money, oldest expected date first. This
+   is the chasing list, and it is the list the commission plan is run
+   against — so it carries the rep on every line. */
+function collectBook(opt) {
+  const o = opt || {};
+  const out = [];
+  live('deals').filter(d => isWon(d)).forEach(d => {
+    const s = collectState(d);
+    if (!s.quote) return;
+    s.rows.forEach(r => {
+      if (o.openOnly && r.settled) return;
+      out.push({ deal: d, quote: s.quote, row: r, ownerId: d.ownerId,
+        company: (d.companyId && (getCo(d.companyId) || {}).name) || '' });
+    });
+  });
+  return out.sort((a, b) => String(a.row.due || '9999').localeCompare(String(b.row.due || '9999')));
+}
+const collectTotals = rows => rows.reduce((t, x) => {
+  t.amount = q2(t.amount + x.row.amount);
+  t.paid = q2(t.paid + x.row.paid);
+  t.outstanding = q2(t.outstanding + x.row.outstanding);
+  if (x.row.late) t.late = q2(t.late + x.row.outstanding);
+  return t;
+}, { amount: 0, paid: 0, outstanding: 0, late: 0 });
+/* ---------------------------------------------------- end collections */
+
 function billDocHTML(q, doc) {
   /* A DOCUMENT IS A STATEMENT ABOUT ONE MOMENT.
 
@@ -20531,7 +20679,9 @@ function billDocHTML(q, doc) {
 
   const schedule = (Q.schedule || []).length > 1 && !isRcpt
     ? `<div class="qp-section-h">Payment schedule</div><div class="qp-bank-grid">` +
-      (Q.schedule || []).map(s => `<div class="qp-pt">${esc(String(s.pct || 0))}% — ${esc(s.when || '')} · <strong>${M((Q.total || 0) * (Number(s.pct) || 0) / 100)}</strong></div>`).join('') +
+      (Q.schedule || []).map(s => `<div class="qp-pt">${esc(String(s.pct || 0))}% — ${esc(s.when || '')}` +
+        (s.due ? ` (${esc(qDate(s.due))})` : '') +
+        ` · <strong>${M((Q.total || 0) * (Number(s.pct) || 0) / 100)}</strong></div>`).join('') +
       `</div>` : '';
 
   /* Bank details on a receipt invite a customer to pay what they just paid. */
@@ -20873,13 +21023,26 @@ function billAskPayment(q) {
   const dMethod = el('select', { class: 'inp' }, ['Bank transfer', 'Cheque', 'Card', 'Cash', 'Other']
     .map(m => el('option', { value: m, text: m })));
   const dRef = el('input', { class: 'inp', placeholder: 'transfer reference, cheque no.' });
+  /* A transfer arrives as an amount, not as a labelled instalment. Saying
+     which one it settles is better than guessing — but guessing in due
+     order is better than nothing, so the field is optional. */
+  const staged = stageIsSplit(q);
+  const dStage = staged ? el('select', { class: 'inp' }) : null;
+  if (staged) {
+    dStage.appendChild(el('option', { value: '', text: 'Work it out from what is owed' }));
+    collectRows(q).forEach(r => dStage.appendChild(el('option', { value: r.key || ('i' + r.i),
+      text: r.pct + '% — ' + (r.when || 'no wording') + (r.due ? ' (' + qDate(r.due) + ')' : '') +
+            ' · ' + qMoney(r.outstanding, q) + (r.settled ? ' · settled' : ' outstanding') })));
+  }
   const body = el('div', {}, [
     el('p', { class: 'sub', style: 'margin:0 0 var(--sp-3);line-height:1.55',
       text: 'Order total ' + qMoney(q.total, q) + ' · received so far ' + qMoney(billPaid(q), q) +
             ' · outstanding ' + qMoney(billDue(q), q) }),
     el('div', { class: 'grid2' }, [fld('Amount received', dAmt), fld('Date received', dDate),
-      fld('Method', dMethod), fld('Reference', dRef)])
-  ]);
+      fld('Method', dMethod), fld('Reference', dRef)]),
+    staged ? fld('Which milestone it settles', dStage,
+      'Leave it as it is and the money is applied to the earliest milestone still owing, then onward.') : null
+  ].filter(Boolean));
   modal('Record a payment — ' + (q.name || ''), body, [
     el('button', { class: 'btn', text: 'Cancel', onclick: closeAll }),
     el('button', { class: 'btn primary', html: ico('check', 14) + ' Record it', onclick: () => {
@@ -20887,8 +21050,16 @@ function billAskPayment(q) {
       if (amt <= 0) return toast('A payment needs an amount', 'err');
       closeAll();
       const fresh = getQuote(q.id) || q;
+      /* The key is written onto the schedule row the moment a payment
+         names it, so the link survives the rows being reordered. */
+      let sk = '';
+      if (staged && dStage.value) {
+        const r = collectRows(fresh).find(x => (x.key || ('i' + x.i)) === dStage.value);
+        if (r) sk = r.key || stageKeyFor(fresh, r.i);
+      }
       fresh.payments = billPays(fresh).concat([{ key: uid('P'), amount: amt, date: dDate.value,
-        method: dMethod.value, reference: dRef.value.trim(), at: new Date().toISOString(), by: myEmail() }]);
+        method: dMethod.value, reference: dRef.value.trim(), stageKey: sk || null,
+        at: new Date().toISOString(), by: myEmail() }]);
       quoteSave(fresh);
       if (fresh.dealId) logAct({ dealId: fresh.dealId, ownerId: fresh.ownerId, kind: 'note',
         html: `Payment of <b>${esc(qMoney(amt, fresh))}</b> recorded against quote ${esc(fresh.ref)}` +
@@ -21667,10 +21838,15 @@ function quoteBuild(q) {
     (w.schedule || []).forEach((m, i) => {
       const pc = el('input', { class: 'inp num', type: 'number', min: '0', max: '100', value: String(m.pct) });
       const wn = el('input', { class: 'inp', value: m.when || '' });
+      /* The wording is what the customer reads; the date is what makes a
+         payment chaseable. Without one nothing can be called late. */
+      const dd = el('input', { class: 'inp', type: 'date', value: m.due || '', title: 'When it is expected' });
       pc.addEventListener('input', () => { m.pct = Math.max(0, Math.min(100, parseFloat(pc.value) || 0)); paintTotalPct(); });
       wn.addEventListener('input', () => { m.when = wn.value; });
+      dd.addEventListener('change', () => { m.due = dd.value; });
       sched.appendChild(el('div', { class: 'qbline' }, [
-        el('div', { style: 'flex:1' }, [wn]),
+        el('div', { style: 'flex:1;min-width:9rem' }, [wn]),
+        el('div', { style: 'width:9.5rem' }, [dd]),
         el('div', { class: 'qbqty' }, [el('span', { class: 'sub', text: '%' }), pc]),
         (w.schedule.length > 1 ? el('button', { class: 'btn sm ghost', html: ico('x', 13),
           onclick: () => { w.schedule.splice(i, 1); paintSched(); paintTotalPct(); } }) : el('span', { style: 'width:2rem' }))]));
@@ -21686,7 +21862,7 @@ function quoteBuild(q) {
   s5.appendChild(sched);
   s5.appendChild(pctNote);
   s5.appendChild(el('button', { class: 'btn sm', style: 'margin-top:var(--sp-2)', text: '+ Another milestone',
-    onclick: () => { w.schedule.push({ pct: 0, when: '' }); paintSched(); paintTotalPct(); } }));
+    onclick: () => { w.schedule.push({ pct: 0, when: '', due: '' }); paintSched(); paintTotalPct(); } }));
   const bankOn = el('input', { type: 'checkbox', checked: w.payBank ? true : null });
   const iban = el('input', { class: 'inp', value: (w.bank || {}).iban || '' });
   const acct = el('input', { class: 'inp', value: (w.bank || {}).account || '' });
@@ -21800,6 +21976,167 @@ function quoteBuild(q) {
 }
 
 /* ---------------------------------------------------- on the deal */
+/* ================================================================
+   THE MONEY TAB ON A DEAL
+   Booked is what was sold and does not move. Everything else is the
+   money's own progress through the schedule.
+   ================================================================ */
+/* ================================================================
+   COLLECTIONS
+   Every won deal that still owes money, by the date it is expected.
+   Two jobs in one list: what to chase this week, and what the Finance
+   Suite applies the commission plan to — which is why every line
+   carries the rep and the date the money actually landed.
+   ================================================================ */
+const collectOverdue = () => collectBook({ openOnly: true }).filter(x => x.row.late);
+function viewCollect(root) {
+  const f = VIEW.colF = VIEW.colF || { who: 'all', show: 'open' };
+  const all = collectBook({ openOnly: f.show !== 'all' });
+  const rows = f.who === 'all' ? all : all.filter(x => String(x.ownerId) === f.who);
+  const t = collectTotals(rows);
+
+  root.appendChild(viewHead(null, [
+    el('button', { class: 'btn', html: ico('dl', 14) + ' Export for the Finance Suite', onclick: () => {
+      download('corev-collections-' + TODAY() + '.csv', toCSV(rows, [
+        { h: 'Deal', f: x => x.deal.name }, { h: 'Company', f: x => x.company },
+        { h: 'Rep', f: x => ownerName(x.ownerId) },
+        { h: 'Quote', f: x => x.quote.ref },
+        { h: 'Order value', f: x => x.quote.total },
+        { h: 'Currency', f: x => x.quote.international ? 'USD' : 'AED' },
+        { h: 'Milestone', f: x => x.row.when },
+        { h: 'Percent', f: x => x.row.pct },
+        { h: 'Amount', f: x => x.row.amount },
+        { h: 'Expected', f: x => x.row.due || '' },
+        { h: 'Invoiced', f: x => x.row.invoiced },
+        { h: 'Invoiced on', f: x => x.row.invoicedAt || '' },
+        { h: 'Collected', f: x => x.row.paid },
+        /* the date the commission becomes payable */
+        { h: 'Collected on', f: x => x.row.settled ? (x.row.paidAt || '') : '' },
+        { h: 'Outstanding', f: x => x.row.outstanding },
+        { h: 'Days late', f: x => x.row.daysLate || '' },
+        { h: 'Deal closed', f: x => x.deal.closeDate || '' }
+      ]), 'text/csv');
+      toast('Exported ' + rows.length + ' milestone' + (rows.length === 1 ? '' : 's'), 'ok');
+    } })
+  ]));
+
+  const tiles = el('div', { class: 'tiles' });
+  const tile = (k, v, tone, sub) => tiles.appendChild(el('div', { class: 'tile' }, [
+    el('div', { class: 'lbl', text: k }),
+    el('div', { class: 'big', style: tone ? 'color:var(--' + tone + ')' : '', text: CFG.currency + ' ' + money(v) }),
+    sub ? el('div', { class: 'sub', text: sub }) : null].filter(Boolean)));
+  tile('Outstanding', t.outstanding, t.outstanding ? '' : 'good',
+    rows.length + ' milestone' + (rows.length === 1 ? '' : 's'));
+  tile('Overdue', t.late, t.late ? 'critical' : 'good',
+    rows.filter(x => x.row.late).length + ' past its date');
+  tile('Collected', t.paid, 'good', 'on these orders');
+  tile('Billed in all', t.amount, '', 'across the milestones shown');
+  root.appendChild(tiles);
+
+  const bar = el('div', { class: 'qacts', style: 'margin-bottom:var(--sp-3)' });
+  const reps = [...new Set(all.map(x => String(x.ownerId)))];
+  const sel = el('select', { class: 'inp', style: 'max-width:16rem' });
+  sel.appendChild(el('option', { value: 'all', text: 'Everybody', selected: f.who === 'all' || null }));
+  reps.forEach(id => sel.appendChild(el('option', { value: id, text: ownerName(id),
+    selected: f.who === id || null })));
+  sel.addEventListener('change', () => { f.who = sel.value; render(); });
+  bar.appendChild(sel);
+  [['open', 'Still owing'], ['all', 'Everything']].forEach(([v, lab]) =>
+    bar.appendChild(el('button', { class: 'btn sm' + (f.show === v ? ' primary' : ''), text: lab,
+      onclick: () => { f.show = v; render(); } })));
+  root.appendChild(bar);
+
+  if (!rows.length) {
+    root.appendChild(el('div', { class: 'empty', html: ico('check', 30) +
+      '<h4>Nothing outstanding</h4><p>Every milestone on every won deal has been collected.</p>' }));
+    return;
+  }
+  const host = el('div');
+  dataTable(host, {
+    key: 'collections', noun: 'milestones', rows, per: 40, defaultSort: 4, defaultDir: 1,
+    cols: [
+      { h: 'Deal', v: x => x.deal.name, r: x => `<a class="quote-name-link">${esc(x.deal.name)}</a>` +
+        (x.company ? `<div class="cellsub">${esc(x.company)}</div>` : '') },
+      { h: 'Rep', v: x => ownerName(x.ownerId) },
+      { h: 'Milestone', v: x => x.row.when, r: x => esc(x.row.when || '—') +
+        `<div class="cellsub">${esc(String(x.row.pct))}% of ${esc(qMoney(x.quote.total, x.quote))}</div>` },
+      { h: 'Amount', num: true, v: x => x.row.amount,
+        r: x => `<span class="mono">${esc(qMoney(x.row.amount, x.quote))}</span>` },
+      { h: 'Expected', v: x => x.row.due || '9999', r: x => x.row.due
+        ? (x.row.late ? `<span style="color:var(--critical-ink)">${esc(qDate(x.row.due))}</span>` : esc(qDate(x.row.due)))
+        : '<span class="cellsub">no date</span>' },
+      { h: 'State', v: x => x.row.settled ? 2 : x.row.late ? 0 : 1, r: x => x.row.settled
+        ? `<span class="tag good">collected ${esc(x.row.paidAt ? qDate(x.row.paidAt) : '')}</span>`
+        : x.row.late ? `<span class="tag bad">${x.row.daysLate}d late</span>`
+        : x.row.invoiced > 0 ? '<span class="tag info">invoiced</span>'
+        : '<span class="tag">not invoiced</span>' },
+      { h: 'Outstanding', num: true, v: x => x.row.outstanding,
+        r: x => x.row.outstanding ? `<span class="mono">${esc(qMoney(x.row.outstanding, x.quote))}</span>` : '—' }
+    ],
+    onRow: x => openDeal(x.deal.id, 'Money')
+  });
+  root.appendChild(host);
+}
+
+function dealMoney(d) {
+  const w = el('div');
+  const s = collectState(d);
+  if (!s.quote) {
+    w.appendChild(el('div', { class: 'empty', html: ico('clip', 30) +
+      '<h4>No quote on this deal yet</h4><p>The payment schedule comes off the quote. Raise one and ' +
+      'the milestones, the invoices and what has been collected all show here.</p>' }));
+    return w;
+  }
+  const c = card('The money on this deal', s.staged
+    ? 'Closed at the full value; collected as the schedule falls due'
+    : 'Paid in one go');
+  const tiles = el('div', { class: 'tiles', style: 'margin-bottom:0' });
+  const tile = (k, v, tone) => tiles.appendChild(el('div', { class: 'tile' }, [
+    el('div', { class: 'lbl', text: k }),
+    el('div', { class: 'big', style: tone ? 'color:var(--' + tone + ')' : '', text: qMoney(v, s.quote) })]));
+  tile('Booked', s.booked);
+  tile('Invoiced', s.invoiced);
+  tile('Collected', s.collected, s.collected >= s.booked ? 'good' : '');
+  tile('Outstanding', s.outstanding, s.late.length ? 'critical' : '');
+  c.body.appendChild(tiles);
+  if (s.overpaid > 0) c.body.appendChild(el('p', { class: 'sub', style: 'margin:var(--sp-3) 0 0;color:var(--warning)',
+    text: qMoney(s.overpaid, s.quote) + ' has been received beyond what this order is worth — check the payments.' }));
+  if (s.uninvoiced > 0 && s.staged) c.body.appendChild(el('p', { class: 'sub',
+    style: 'margin:var(--sp-3) 0 0;line-height:1.55',
+    text: qMoney(s.uninvoiced, s.quote) + ' of this order has not been invoiced yet.' }));
+
+  if (s.staged) {
+    const list = el('div', { style: 'margin-top:var(--sp-3)' });
+    s.rows.forEach(r => {
+      const tag = r.settled ? el('span', { class: 'tag good', text: 'collected ' + (r.paidAt ? qDate(r.paidAt) : '') })
+        : r.late ? el('span', { class: 'tag bad', text: r.daysLate + ' day' + (r.daysLate === 1 ? '' : 's') + ' late' })
+        : r.paid > 0 ? el('span', { class: 'tag warn', text: 'part paid' })
+        : r.invoiced > 0 ? el('span', { class: 'tag info', text: 'invoiced' })
+        : el('span', { class: 'tag', text: 'not invoiced' });
+      list.appendChild(el('div', { class: 'brow' }, [
+        el('div', { style: 'flex:1;min-width:0' }, [
+          el('b', { text: r.pct + '% — ' + (r.when || 'no wording') }),
+          el('div', { class: 'sub', text: [r.due ? 'expected ' + qDate(r.due) : 'no date set',
+            qMoney(r.amount, s.quote),
+            r.paid > 0 && !r.settled ? qMoney(r.paid, s.quote) + ' received' : null,
+            r.outstanding > 0 ? qMoney(r.outstanding, s.quote) + ' outstanding' : null
+          ].filter(Boolean).join(' · ') })
+        ]), tag ]));
+    });
+    c.body.appendChild(list);
+    c.body.appendChild(el('p', { class: 'sub', style: 'margin:var(--sp-3) 0 0;line-height:1.55',
+      text: 'Commission on a staged order is earned as each milestone is collected, so these dates are the ones ' +
+            'the payout plan runs on. The rates themselves live in the Finance Suite — export below.' }));
+  }
+  const acts = el('div', { class: 'qacts', style: 'margin-top:var(--sp-3)' });
+  acts.appendChild(el('button', { class: 'btn', html: ico('check', 14) + ' Record a payment',
+    onclick: () => billAskPayment(s.quote) }));
+  acts.appendChild(el('button', { class: 'btn', html: ico('right', 14) + ' Open the quote',
+    onclick: () => { closeAll(); VIEW.quoteOpen = s.quote.id; go('quotes'); } }));
+  c.body.appendChild(acts);
+  w.appendChild(c.node);
+  return w;
+}
 function dealQuotes(d) {
   const wrap = el('div', {});
   const rows = quotesForDeal(d.id);
@@ -27004,7 +27341,7 @@ const VIEWS = {
   review: viewReview, demos: viewDemos, requests: viewRequests,
   monthly: viewMonthly, forecast: viewForecast, settings: viewSettings,
   perf: viewPerf, leads: viewLeads, quotes: viewQuotes,
-  rules: viewRules, guide: viewGuide, closing: viewClosing
+  rules: viewRules, guide: viewGuide, closing: viewClosing, collect: viewCollect
 };
 const TITLES = {
   dashboard: 'Executive Summary', deals: 'Deals',
