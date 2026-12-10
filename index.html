@@ -1,4 +1,4 @@
-<!--corev-build:1.97.0-->
+<!--corev-build:1.98.0-->
 <!DOCTYPE html>
 <html lang="en" data-theme="dark">
 <head>
@@ -2339,7 +2339,7 @@ body.infoprint nav.side,body.infoprint header.top,body.infoprint .infobar{displa
 
 /* Bump VERSION on every build. It shows on the sign-in card, in the sidebar
    and in Settings, so a rep on a stale cached copy is obvious at a glance. */
-const VERSION = '1.97.0';
+const VERSION = '1.98.0';
 const RELEASED = '2026-10-03';
 
 const CFG = {
@@ -25572,6 +25572,219 @@ const reportToList = () => String((DB.config || {}).leadReportTo !== undefined
 const reportOn = () => (DB.config || {}).leadReportOn !== false;
 const reportToReps = () => (DB.config || {}).leadReportReps !== false;
 
+/* ================================================================
+   THE DAILY REPORT, ON DEMAND
+
+   The service sends it at noon. This is the same report, built here,
+   for the two times you want it before then: to read what the last
+   twenty-four hours actually looks like, and to send it now.
+
+   It is built in the browser rather than asked of the service on
+   purpose. Triggering the service needs a key with report:send, and
+   putting that key in eight browsers would mean anybody holding it
+   could make the service email the whole team — for a button that one
+   admin presses occasionally, that is a poor trade. Here the person
+   pressing it is already signed in, so the mail goes out through their
+   own Microsoft token and no new secret exists anywhere.
+
+   PAIRED WITH src/lib/dailyreport.js IN THE API.
+
+   Two implementations of one report can drift, and a report that says
+   something different depending on who asked for it is worse than no
+   report. They are kept together by sharing the parts that matter:
+   stampAt() and isLogLine() are this tool's own, the same functions the
+   service's rules were written from, and the kinds below are the same
+   nine in the same order. Change a rule in one and change it in the
+   other — test113 checks this side, daily-report.test.mjs the other.
+   ================================================================ */
+const RPT_KIND = { new: 'New lead', note: 'Update', contact: 'Contacted',
+  stage: 'Moved', lost: 'Lost', assigned: 'Assigned', mailed: 'Handover sent',
+  demo: 'Demo completed', deal: 'Deal opened' };
+const RPT_COLOUR = { lost: '#b42318', deal: '#067647', demo: '#067647', new: '#1a56db' };
+const rptMs = v => { const t = Date.parse(v || ''); return isNaN(t) ? 0 : t; };
+
+function rptEvents(from, to) {
+  const out = [];
+  const inWin = t => t >= from && t < to;
+  const add = (l, kind, text, at, by) => out.push({
+    leadId: l.id, lead: l.name || 'unnamed', company: l.company || '',
+    rep: String(l.assignee || ''), kind, text, at, by: by || '' });
+
+  live('leads').forEach(l => {
+    if (inWin(rptMs(l.createdAt))) add(l, 'new', 'Arrived' +
+      (l.source ? ' from ' + l.source : '') + (l.emirate ? ' · ' + l.emirate : ''), rptMs(l.createdAt));
+
+    (Array.isArray(l.updates) ? l.updates : []).forEach(u => {
+      if (isLogLine(u)) return;                 /* the tool's own chatter is not the rep's work */
+      const t = rptMs(u.at);
+      if (inWin(t)) add(l, 'note', String(u.text || '').trim(), t, u.by || '');
+    });
+
+    (Array.isArray(l.touches) ? l.touches : []).forEach(tc => {
+      const t = rptMs(tc.doneAt);
+      if (tc.doneAt && inWin(t)) add(l, 'contact', 'Contacted' +
+        (tc.channel ? ' by ' + tc.channel : '') + (tc.when ? ' — ' + tc.when : ''), t, tc.by || '');
+    });
+
+    /* A stage set within a minute of the lead arriving is the stage it
+       arrived at, not a move — on a new record every field carries the
+       moment it was created. */
+    const stageAt = stampAt(l, 'stage');
+    const bornAt = rptMs(l.createdAt);
+    if (inWin(stageAt) && !(bornAt && Math.abs(stageAt - bornAt) < 6e4)) {
+      const lost = String(l.stage || '') === 'Lost';
+      add(l, lost ? 'lost' : 'stage',
+        lost ? ('Lost' + (l.lostReason ? ' — ' + l.lostReason : '')) : ('Moved to ' + (l.stage || 'New')),
+        stageAt, l._by || '');
+    }
+    const asg = rptMs(l.handedOverAt) || rptMs(l.assignedAt) || stampAt(l, 'assignee');
+    if (inWin(asg) && l.assignee) add(l, 'assigned',
+      'Assigned to ' + (ownerName(l.assignee) || l.assignee), asg, l._by || '');
+    if (inWin(rptMs(l.mailedAt))) add(l, 'mailed',
+      'Handover emailed to ' + (l.mailedTo || ownerName(l.assignee) || 'the rep'), rptMs(l.mailedAt));
+    if (inWin(rptMs(l.demoDoneAt))) add(l, 'demo', 'Demo completed', rptMs(l.demoDoneAt));
+    const dealAt = stampAt(l, 'dealId');
+    if (l.dealId && inWin(dealAt)) add(l, 'deal', 'A deal was opened from this lead', dealAt);
+  });
+  return out.sort((a, b) => a.at - b.at);
+}
+
+function rptByRep(events) {
+  const by = new Map();
+  events.forEach(e => {
+    const k = e.rep || '';
+    if (!by.has(k)) by.set(k, { rep: k, name: ownerName(e.rep), events: [], leads: new Set() });
+    const g = by.get(k); g.events.push(e); g.leads.add(e.leadId);
+  });
+  return [...by.values()].sort((a, b) => b.events.length - a.events.length);
+}
+function rptTotals(events) {
+  const t = { all: events.length, leads: new Set(events.map(e => e.leadId)).size };
+  Object.keys(RPT_KIND).forEach(k => { t[k] = events.filter(e => e.kind === k).length; });
+  return t;
+}
+
+const rptTime = t => { try { return new Date(t).toLocaleTimeString('en-GB',
+  { hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Dubai' }); }
+  catch (e) { return new Date(t).toISOString().slice(11, 16); } };
+const rptDay = t => { try { return new Date(t).toLocaleDateString('en-GB',
+  { day: '2-digit', month: 'short', timeZone: 'Asia/Dubai' }); }
+  catch (e) { return new Date(t).toISOString().slice(0, 10); } };
+
+function rptHTML(groups, totals, from, to, opt) {
+  const o = opt || {};
+  const head = `<div style="font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:#11151c;max-width:720px">
+    <div style="font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:#889;margin-bottom:6px">CoreV Sales CRM · Marketing leads</div>
+    <h2 style="margin:0 0 4px;font-size:21px;line-height:1.25">${esc(o.title || 'What the team did with the marketing leads')}</h2>
+    <p style="margin:0 0 20px;color:#5b6474;font-size:14px">${esc(rptDay(from))} ${esc(rptTime(from))} to ${esc(rptDay(to))} ${esc(rptTime(to))} · ${esc(o.span || 'the last 24 hours')}</p>`;
+
+  if (!totals.all) return head +
+    `<p style="margin:0 0 18px;padding:14px 16px;background:#f6f8fa;border-radius:8px;line-height:1.6">
+      <b>Nothing to report.</b> No contact was logged, no update written and no lead moved in this window.
+      This line is here so that an empty inbox means the report did not run, rather than a quiet day.</p></div>`;
+
+  const chip = (n, label) => n ? `<span style="display:inline-block;margin:0 14px 6px 0;font-size:13px">
+    <b style="font-size:17px">${n}</b> <span style="color:#5b6474">${esc(label)}</span></span>` : '';
+  const summary = `<div style="margin:0 0 20px;padding:12px 14px;background:#f6f8fa;border-radius:8px">
+    ${chip(totals.leads, totals.leads === 1 ? 'lead touched' : 'leads touched')}
+    ${chip(totals.contact, 'contacted')}${chip(totals.note, totals.note === 1 ? 'update' : 'updates')}
+    ${chip(totals.stage, 'moved')}${chip(totals.demo, 'demos done')}
+    ${chip(totals.deal, 'deals opened')}${chip(totals.lost, 'lost')}${chip(totals.new, 'new in')}</div>`;
+
+  const section = g => {
+    const byLead = new Map();
+    g.events.forEach(e => {
+      if (!byLead.has(e.leadId)) byLead.set(e.leadId, { lead: e.lead, company: e.company, rows: [] });
+      byLead.get(e.leadId).rows.push(e);
+    });
+    const leads = [...byLead.values()].map(L => {
+      const rows = L.rows.map(e => `<tr>
+        <td width="46" style="width:46px;padding:3px 10px 3px 0;color:#889;font-size:12px;white-space:nowrap;vertical-align:top">${esc(rptTime(e.at))}</td>
+        <td width="104" style="width:104px;padding:3px 10px 3px 0;font-size:12px;white-space:nowrap;vertical-align:top;color:${RPT_COLOUR[e.kind] || '#5b6474'}">${esc(RPT_KIND[e.kind] || e.kind)}</td>
+        <td style="padding:3px 0;font-size:13.5px;line-height:1.5">${esc(e.text)}${e.by ? ` <span style="color:#889">— ${esc(e.by)}</span>` : ''}</td></tr>`).join('');
+      return `<div style="margin:0 0 14px">
+        <div style="font-weight:600;font-size:14px">${esc(L.lead)}${L.company ? ` <span style="color:#889;font-weight:400">· ${esc(L.company)}</span>` : ''}</div>
+        <table style="border-collapse:collapse;margin-top:2px;table-layout:fixed;width:100%">${rows}</table></div>`;
+    }).join('');
+    return `<div style="margin:0 0 26px">
+      <div style="font-weight:700;font-size:15px;padding-bottom:6px;border-bottom:2px solid #11151c;margin-bottom:10px">
+        ${esc(g.name)} <span style="font-weight:400;color:#5b6474;font-size:13px">· ${g.leads.size} lead${g.leads.size === 1 ? '' : 's'}, ${g.events.length} change${g.events.length === 1 ? '' : 's'}</span></div>
+      ${leads}</div>`;
+  };
+  return head + summary + groups.map(section).join('') +
+    `<p style="margin:18px 0 0;font-size:12px;color:#889;line-height:1.6">${esc(o.footer ||
+      'Sent from the CRM on request. The scheduled one goes out at noon each day.')}</p></div>`;
+}
+
+/* ---------------------------------------------------- what the button does */
+function rptBuild(hours) {
+  const to = Date.now(), from = to - Math.max(1, Number(hours) || 24) * 36e5;
+  const ev = rptEvents(from, to);
+  return { from, to, events: ev, groups: rptByRep(ev), totals: rptTotals(ev) };
+}
+
+function rptPreview(hours) {
+  const r = rptBuild(hours);
+  const span = (Number(hours) || 24) === 24 ? 'the last 24 hours' : 'the last ' + hours + ' hours';
+  const frame = el('iframe', { style: 'width:100%;height:60vh;border:1px solid var(--line);' +
+    'border-radius:var(--r-md);background:#fff' });
+  frame.setAttribute('sandbox', '');
+  frame.srcdoc = '<!doctype html><meta charset="utf-8"><body style="margin:0;padding:20px;background:#fff">' +
+    rptHTML(r.groups, r.totals, r.from, r.to, { span }) + '</body>';
+  const to = reportToList();
+  modal('The report as it stands', el('div', {}, [
+    el('p', { class: 'sub', style: 'margin:0 0 var(--sp-3);line-height:1.55',
+      text: r.totals.all + ' change' + (r.totals.all === 1 ? '' : 's') + ' across ' +
+        r.totals.leads + ' lead' + (r.totals.leads === 1 ? '' : 's') + ' in ' + span +
+        '. Nothing has been sent — this is what the email would say.' }),
+    frame
+  ]), [
+    el('button', { class: 'btn', text: 'Close', onclick: closeAll }),
+    to.length ? el('button', { class: 'btn primary', html: ico('mail', 14) + ' Send it now to ' +
+      to.length + ' ' + (to.length === 1 ? 'person' : 'people'),
+      onclick: () => { closeAll(); rptSendAsk(hours); } }) : null
+  ].filter(Boolean), true);
+}
+
+/* Sent through the signed-in person's own token — so it leaves from the
+   address the team's mail is locked to, and no key lives in the browser. */
+async function rptSendNow(hours) {
+  const to = reportToList();
+  if (!to.length) return toast('Nobody is on the list — add an address first', 'err');
+  if (SYNC.mode !== 'onedrive') return toast('Sign in with Microsoft to send it from here', 'err');
+  const r = rptBuild(hours);
+  const span = (Number(hours) || 24) === 24 ? 'the last 24 hours' : 'the last ' + hours + ' hours';
+  toast('Sending…');
+  try {
+    await graphSendMail(to, 'Marketing leads · what the team did · ' + rptDay(r.to),
+      rptHTML(r.groups, r.totals, r.from, r.to, { span,
+        footer: 'Sent from the CRM on request by ' + ((AUTH.user && AUTH.user.name) || myMail()) +
+                '. The scheduled one goes out at noon each day.' }),
+      [], null, { hold: true });
+    DB.config.leadReportAt = new Date().toISOString();
+    DB.config.leadReportSent = 1;
+    DB.config.leadReportEvents = r.totals.all;
+    DB.config.leadReportErr = null;
+    DB.config._v = now(); SYNC.dirty.add('config'); touch('config');
+    render();
+    toast('Sent to ' + to.join(', '), 'ok');
+    return true;
+  } catch (e) {
+    toast('Could not send it: ' + String(e.message || e).slice(0, 120), 'err');
+    return false;
+  }
+}
+function rptSendAsk(hours) {
+  const to = reportToList();
+  const r = rptBuild(hours);
+  confirmDo('Send the report now',
+    `${r.totals.all} change${r.totals.all === 1 ? '' : 's'} across ${r.totals.leads} lead` +
+    `${r.totals.leads === 1 ? '' : 's'} goes to ${to.join(', ')}. It is sent from your own mailbox rather ` +
+    `than by the service, and it does not replace the one at noon — that still goes out as usual.`,
+    'Send it', () => rptSendNow(hours));
+}
+/* ---------------------------------------------------- end on demand */
+
 function reportCard() {
   const c = card('The daily lead report',
     'Sent by the service at 12:00 every day, covering the previous 24 hours');
@@ -25603,7 +25816,23 @@ function reportCard() {
     DB.config._v = now(); SYNC.dirty.add('config'); touch('config');
     render(); toast(onBox.checked ? 'Saved — ' + cleaned.length + ' on the list' : 'Saved — the report is off', 'ok');
   } });
-  c.body.appendChild(el('div', { style: 'margin-top:var(--sp-3)' }, [save]));
+  /* ---- before noon, if somebody wants it now ---- */
+  const hrs = el('select', { class: 'inp', style: 'max-width:11rem' });
+  [[24, 'the last 24 hours'], [48, 'the last 2 days'], [72, 'the last 3 days'],
+   [168, 'the last week']].forEach(([v, lab]) =>
+    hrs.appendChild(el('option', { value: String(v), text: lab, selected: v === 24 || null })));
+  const acts = el('div', { class: 'qacts', style: 'margin-top:var(--sp-3)' });
+  acts.appendChild(save);
+  acts.appendChild(el('div', { style: 'flex:1' }));
+  acts.appendChild(hrs);
+  acts.appendChild(el('button', { class: 'btn', html: ico('clip', 14) + ' See it now',
+    onclick: () => rptPreview(Number(hrs.value) || 24) }));
+  acts.appendChild(el('button', { class: 'btn', html: ico('mail', 14) + ' Send it now',
+    onclick: () => rptSendAsk(Number(hrs.value) || 24) }));
+  c.body.appendChild(acts);
+  c.body.appendChild(el('p', { class: 'sub', style: 'margin:var(--sp-2) 0 0;line-height:1.55',
+    text: 'Seeing it sends nothing. Sending it goes out from your own mailbox rather than from the ' +
+          'service, and does not replace the one at noon.' }));
 
   /* WHAT THE SERVICE SAID LAST TIME IT RAN.
      The same channel as the handover mail, for the same reason: a report
