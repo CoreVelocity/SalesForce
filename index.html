@@ -1,4 +1,4 @@
-<!--corev-build:1.96.0-->
+<!--corev-build:1.97.0-->
 <!DOCTYPE html>
 <html lang="en" data-theme="dark">
 <head>
@@ -2339,7 +2339,7 @@ body.infoprint nav.side,body.infoprint header.top,body.infoprint .infobar{displa
 
 /* Bump VERSION on every build. It shows on the sign-in card, in the sidebar
    and in Settings, so a rep on a stale cached copy is obvious at a glance. */
-const VERSION = '1.96.0';
+const VERSION = '1.97.0';
 const RELEASED = '2026-10-03';
 
 const CFG = {
@@ -24290,6 +24290,7 @@ function viewSettings(root) {
   cB.node.classList.add('span2');
   g.appendChild(cB.node);
 
+  { const cR = reportCard(); cR.classList.add('span2'); g.appendChild(cR); }
   { const cRef = refSettingsCard(); cRef.classList.add('span2'); g.appendChild(cRef); }
 
   root.appendChild(g);
@@ -25557,6 +25558,88 @@ function mailLockCard(want) {
 
    The service now writes what the mail step did into the same shared config
    it already stamps, and this is where it is read back. */
+/* ================================================================
+   THE DAILY REPORT ON THE MARKETING LEADS
+   Sent by the service at noon, covering the previous twenty-four
+   hours. Everything about it that a person would want to change —
+   who gets it, whether reps get their own, whether it runs at all —
+   is a setting here rather than a redeploy.
+   ================================================================ */
+const REPORT_TO_DEFAULT = 'Ahmed@core-velocity.com';
+const reportToList = () => String((DB.config || {}).leadReportTo !== undefined
+  ? DB.config.leadReportTo : REPORT_TO_DEFAULT)
+  .split(/[,;\s]+/).map(x => x.trim()).filter(x => x.includes('@'));
+const reportOn = () => (DB.config || {}).leadReportOn !== false;
+const reportToReps = () => (DB.config || {}).leadReportReps !== false;
+
+function reportCard() {
+  const c = card('The daily lead report',
+    'Sent by the service at 12:00 every day, covering the previous 24 hours');
+  const list = el('input', { class: 'inp', value: reportToList().join(', '),
+    placeholder: 'ahmed@core-velocity.com, gladys@core-velocity.com' });
+  const onBox = el('input', { type: 'checkbox', checked: reportOn() ? true : null });
+  const repBox = el('input', { type: 'checkbox', checked: reportToReps() ? true : null });
+
+  c.body.appendChild(el('p', { class: 'sub', style: 'margin:0 0 var(--sp-3);line-height:1.6',
+    text: 'Who was contacted, what was written down, which leads moved and which were lost — by rep. ' +
+          'It goes out on a quiet day too, saying there was nothing to report, so an empty inbox means ' +
+          'the report did not run rather than that nobody did anything.' }));
+  c.body.appendChild(fld('Who receives it', list,
+    'Separate addresses with commas. Everyone here gets the whole team’s account.'));
+  c.body.appendChild(el('label', { class: 'qblink', style: 'margin-top:var(--sp-2)' }, [onBox,
+    el('span', { style: 'flex:1' }, [el('b', { text: 'Send it' }),
+      el('div', { class: 'sub', text: 'Switch this off and the service stops sending without anything being redeployed.' })])]));
+  c.body.appendChild(el('label', { class: 'qblink' }, [repBox,
+    el('span', { style: 'flex:1' }, [el('b', { text: 'Each rep also gets their own' }),
+      el('div', { class: 'sub', text: 'A second email per rep covering only their own leads — the same facts the office is reading.' })])]));
+
+  const save = el('button', { class: 'btn primary', html: ico('check', 14) + ' Save', onclick: () => {
+    const cleaned = list.value.split(/[,;\s]+/).map(x => x.trim()).filter(x => x.includes('@'));
+    if (onBox.checked && !cleaned.length)
+      return toast('Add at least one address, or switch the report off', 'err');
+    DB.config.leadReportTo = cleaned.join(', ');
+    DB.config.leadReportOn = !!onBox.checked;
+    DB.config.leadReportReps = !!repBox.checked;
+    DB.config._v = now(); SYNC.dirty.add('config'); touch('config');
+    render(); toast(onBox.checked ? 'Saved — ' + cleaned.length + ' on the list' : 'Saved — the report is off', 'ok');
+  } });
+  c.body.appendChild(el('div', { style: 'margin-top:var(--sp-3)' }, [save]));
+
+  /* WHAT THE SERVICE SAID LAST TIME IT RAN.
+     The same channel as the handover mail, for the same reason: a report
+     that was refused has to be visible somewhere a person looks, or it
+     is indistinguishable from the quiet day it exists to rule out. */
+  const cfg = DB.config || {};
+  const wrap = el('div', { style: 'margin-top:var(--sp-4);padding-top:var(--sp-3);border-top:1px solid var(--line)' });
+  wrap.appendChild(el('div', { style: 'font-weight:600', text: 'The last run' }));
+  if (!cfg.leadReportAt) {
+    wrap.appendChild(el('p', { class: 'sub', style: 'margin:var(--sp-2) 0 0;line-height:1.6',
+      text: 'The service has not reported a run yet. It will after the first noon once the new build is deployed.' }));
+  } else {
+    const mins = (Date.now() - (Date.parse(cfg.leadReportAt) || 0)) / 60000;
+    const ago = mins < 90 ? Math.round(mins) + ' min ago'
+      : mins < 2880 ? Math.round(mins / 60) + ' hours ago' : Math.round(mins / 1440) + ' days ago';
+    const line = el('p', { class: 'sub', style: 'margin:var(--sp-2) 0 0;line-height:1.6',
+      html: `Ran <b>${esc(ago)}</b> — <b>${Number(cfg.leadReportEvents) || 0}</b> change` +
+        ((Number(cfg.leadReportEvents) || 0) === 1 ? '' : 's') +
+        ` in the window, <b>${Number(cfg.leadReportSent) || 0}</b> email` +
+        ((Number(cfg.leadReportSent) || 0) === 1 ? '' : 's') + ' sent.' });
+    line.style.color = cfg.leadReportErr ? 'var(--critical)' : (Number(cfg.leadReportSent) ? 'var(--good)' : 'var(--ink-2)');
+    wrap.appendChild(line);
+    if (cfg.leadReportErr) wrap.appendChild(el('p', { class: 'sub',
+      style: 'margin:var(--sp-2) 0 0;line-height:1.55;color:var(--critical-ink);' +
+        'background:var(--critical-bg);padding:var(--sp-2) var(--sp-3);border-radius:var(--r-sm)',
+      text: String(cfg.leadReportErr) }));
+  }
+  /* Who would be left out, said before it happens rather than after. */
+  const mute = DB.owners.filter(o => ownerTakesWork(o) && !mailable(o));
+  if (reportToReps() && mute.length) wrap.appendChild(el('p', { class: 'sub',
+    style: 'margin:var(--sp-2) 0 0;line-height:1.55;color:var(--warning)',
+    text: mute.map(o => o.name).join(', ') + (mute.length === 1 ? ' has' : ' have') +
+      ' no email address, so they will not get their own copy. Their work is still in the office one.' }));
+  c.body.appendChild(wrap);
+  return c.node;
+}
 function mailServiceBlock() {
   const c = DB.config || {};
   const wrap = el('div', { style: 'margin-top:var(--sp-4);padding-top:var(--sp-3);border-top:1px solid var(--line)' });
