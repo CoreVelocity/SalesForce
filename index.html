@@ -1,4 +1,4 @@
-<!--corev-build:1.98.0-->
+<!--corev-build:1.99.0-->
 <!DOCTYPE html>
 <html lang="en" data-theme="dark">
 <head>
@@ -1303,6 +1303,7 @@ a.mfact:hover b{text-decoration:underline}
 .qhead{display:flex;gap:var(--sp-4);align-items:flex-start;flex-wrap:wrap}
 .qtotal{font-size:1.6rem;font-weight:650;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
 .qacts{display:flex;gap:var(--sp-2);flex-wrap:wrap;align-items:center}
+.brow.bvoid{opacity:.62}
 .brow{display:flex;gap:var(--sp-2);align-items:center;flex-wrap:wrap;padding:8px 0;border-top:1px solid var(--line)}
 .brow .sub{line-height:1.5}
 .qlines{display:flex;flex-direction:column;border:1px solid var(--line);border-radius:var(--r-md);overflow:hidden}
@@ -2339,7 +2340,7 @@ body.infoprint nav.side,body.infoprint header.top,body.infoprint .infobar{displa
 
 /* Bump VERSION on every build. It shows on the sign-in card, in the sidebar
    and in Settings, so a rep on a stale cached copy is obvious at a glance. */
-const VERSION = '1.98.0';
+const VERSION = '1.99.0';
 const RELEASED = '2026-10-03';
 
 const CFG = {
@@ -20237,8 +20238,29 @@ const billSeries = () => Object.assign(
   (DB.config || {}).billSeries || {});
 
 /* ---------------------------------------------------- the rows */
-const billDocs = q => Array.isArray(q && q.docs) ? q.docs : [];
-const billPays = q => Array.isArray(q && q.payments) ? q.payments : [];
+/* VOIDING, NOT DELETING.
+
+   A payment entered by mistake used to be permanent: payments and
+   documents were only ever appended to, so a wrong figure sat in the
+   collected total for good and a milestone showed as settled when
+   nothing had arrived.
+
+   It is undone by marking the row, never by removing it, for two
+   reasons. Money records are not something to make disappear — an
+   auditor, and anybody reading this next year, is owed the fact that a
+   figure was entered and taken back, by whom and why. And `payments`
+   and `docs` merge ROW BY ROW across browsers: a row deleted here comes
+   straight back from somebody else's copy on the next sync, which is
+   the lost-update fault this tool has been bitten by more than once. A
+   flag merges; an absence does not.
+
+   So billPays() and billDocs() answer with the live rows, which is what
+   every total reads, and the raw lists stay whole underneath. */
+const billVoided = r => !!(r && r.void);
+const billDocsAll = q => Array.isArray(q && q.docs) ? q.docs : [];
+const billPaysAll = q => Array.isArray(q && q.payments) ? q.payments : [];
+const billDocs = q => billDocsAll(q).filter(d => !billVoided(d));
+const billPays = q => billPaysAll(q).filter(p => !billVoided(p));
 const billDocsOf = (q, kind) => billDocs(q).filter(d => d.kind === kind);
 const billHas = (q, kind) => billDocsOf(q, kind).length > 0;
 const billLatest = (q, kind) => billDocsOf(q, kind).slice().sort((a, b) => (b.no || 0) - (a.no || 0))[0] || null;
@@ -20247,9 +20269,14 @@ const billRef = d => d ? String((d.prefix == null ? (BILL_KINDS[d.kind] || {}).p
 
 /* Every document ever issued, across every quote — the basis for both the
    next number and the clash check. */
+/* VOIDED ONES COUNT HERE, AND ONLY HERE.
+   This feeds the next number and the clash check, and a number that was
+   issued is never handed out again — voiding a document cancels the
+   document, not the fact that 1126 was used. Every other total reads
+   billDocs(), which leaves the voided ones out. */
 function billAllDocs() {
   const out = [];
-  (live('quotes') || []).forEach(q => billDocs(q).forEach(d => out.push({ q, d })));
+  (live('quotes') || []).forEach(q => billDocsAll(q).forEach(d => out.push({ q, d })));
   return out;
 }
 function billNextNo(kind) {
@@ -20640,6 +20667,13 @@ function billDocHTML(q, doc) {
      again: an invoice in somebody's hands must not change meaning
      because the quote behind it was edited afterwards. */
   const st = doc.stage || null;
+  /* A voided document that still prints exactly as it did is a document
+     somebody can hand over by accident. */
+  const voidBand = doc.void
+    ? `<div style="margin:0 0 10px;padding:9px 12px;background:#b42318;color:#fff;border-radius:4px;` +
+      `font-size:13px;line-height:1.5"><b>VOID — this document has been cancelled.</b>` +
+      (doc.void.reason ? ' ' + esc(doc.void.reason) + '.' : '') +
+      ` It is kept for the record and is not a request for payment.</div>` : '';
   const totals = isRcpt
     ? `<div class="qp-summary">` +
         sumRow('Order total', M(Q.total)) +
@@ -20707,7 +20741,7 @@ function billDocHTML(q, doc) {
 
   return `<div class="qp-runhead"><img class="qp-logo-img" src="${QUOTE_LOGO_URI}" style="margin:0">` +
       `<div class="qp-runhead-meta">${esc(K.title)} ${esc(billRef(doc))}</div></div>` +
-    `<div class="qp-title">${esc(K.title)}</div>` +
+    voidBand + `<div class="qp-title">${esc(K.title)}</div>` +
     `<div class="qp-cols"><div class="qp-col">` +
       `<div class="qp-section-h">${isRcpt ? 'Received from' : 'Bill to'}</div>${partyBlock}` +
       (isTax ? `<div class="qp-section-h" style="margin-top:14px">Ship to</div>${partyBlock}` : '') +
@@ -21081,6 +21115,149 @@ async function billReceiptFor(q, pay) {
 /* ================================================================
    WHAT IT LOOKS LIKE ON THE QUOTE
    ================================================================ */
+/* ================================================================
+   TAKING ONE BACK
+
+   Voiding a payment or a document, and un-voiding it — because the
+   mistake people actually make is pressing the wrong button, and the
+   mistake after that is pressing the wrong button while undoing it.
+
+   A void never removes the row. It writes who did it, when and why,
+   and every total stops counting it. The row stays visible, struck
+   through, with the reason beside it, so what happened is legible a
+   year later rather than being a figure that silently changed.
+
+   WHY A DOCUMENT'S NUMBER IS NOT GIVEN BACK.
+
+   A voided tax invoice keeps its number and stays in the series. A
+   number that was issued and then reused is how one number ends up on
+   two documents in a customer's hands — the clash the numbering was
+   built to prevent. Voided or not, 1126 was 1126; the next one is 1127.
+   ================================================================ */
+
+/* Both lists are keyed rows that merge row by row, so the void is
+   written onto the row rather than the row being taken out. */
+function billSetVoid(q, list, key, mark) {
+  const fresh = getQuote(q.id) || q;
+  const rows = (list === 'payments' ? billPaysAll(fresh) : billDocsAll(fresh));
+  fresh[list] = rows.map(r => r.key === key ? Object.assign({}, r, { void: mark }) : r);
+  quoteSave(fresh);
+  return fresh;
+}
+
+function billVoidPayment(q, pay) {
+  const why = el('input', { class: 'inp', placeholder: 'entered twice · wrong deal · wrong amount' });
+  const body = el('div', {}, [
+    el('p', { style: 'margin:0 0 var(--sp-3);line-height:1.65;color:var(--ink-2)', html:
+      `<b>${esc(qMoney(pay.amount, q))}</b> received ${esc(qDate(pay.date))}` +
+      (pay.reference ? ` · ${esc(pay.reference)}` : '') + '.<br>' +
+      'It stops counting towards what has been collected, and any milestone it was settling goes back to ' +
+      'outstanding. The record is kept and marked, not deleted — so this is undoable.' }),
+    fld('Why', why, 'Written on the record and into the deal’s activity.')
+  ]);
+  /* A receipt already in a customer's hands is the one case where
+     voiding the payment behind it leaves two documents disagreeing. */
+  const rec = billDocs(q).find(d => d.kind === 'receipt' && d.paymentKey === pay.key);
+  if (rec) body.appendChild(el('div', { class: 'alert', style: 'margin-top:var(--sp-3);border-color:var(--warning)' }, [
+    el('span', { class: 'ic', html: ico('warn', 16) }),
+    el('div', { style: 'flex:1;line-height:1.55', text:
+      'Receipt ' + billRef(rec) + ' was issued against this payment' +
+      (rec.sentTo ? ' and emailed to ' + rec.sentTo : '') + '. Void that too, or the customer is holding a ' +
+      'receipt for money this tool no longer says arrived.' })
+  ]));
+  modal('Void this payment', body, [
+    el('button', { class: 'btn', text: 'Cancel', onclick: closeAll }),
+    el('button', { class: 'btn primary', style: 'background:var(--critical)', html: ico('x', 14) + ' Void it',
+      onclick: () => {
+        const reason = why.value.trim();
+        closeAll();
+        const fresh = billSetVoid(q, 'payments', pay.key,
+          { at: new Date().toISOString(), by: myMail() || 'local',
+            byName: (AUTH.user && AUTH.user.name) || '', reason: reason });
+        if (fresh.dealId) logAct({ dealId: fresh.dealId, ownerId: fresh.ownerId, kind: 'note',
+          html: `Payment of <b>${esc(qMoney(pay.amount, fresh))}</b> dated ${esc(qDate(pay.date))} was ` +
+            `<b>voided</b> on quote ${esc(fresh.ref)}` + (reason ? ` — ${esc(reason)}` : '') });
+        render();
+        toast('Voided · collected is now ' + qMoney(billPaid(getQuote(q.id) || fresh), fresh), 'ok');
+      } })
+  ]);
+}
+
+function billUnvoidPayment(q, pay) {
+  confirmDo('Put this payment back',
+    `${qMoney(pay.amount, q)} dated ${qDate(pay.date)} counts again towards what has been collected on ` +
+    `this order.` + (pay.void && pay.void.reason ? ` It was voided because: ${pay.void.reason}.` : ''),
+    'Put it back', () => {
+      const fresh = billSetVoid(q, 'payments', pay.key, null);
+      if (fresh.dealId) logAct({ dealId: fresh.dealId, ownerId: fresh.ownerId, kind: 'note',
+        html: `Voided payment of <b>${esc(qMoney(pay.amount, fresh))}</b> was <b>restored</b> on quote ${esc(fresh.ref)}` });
+      render();
+      toast('Back · collected is now ' + qMoney(billPaid(getQuote(q.id) || fresh), fresh), 'ok');
+    });
+}
+
+function billVoidDoc(q, doc) {
+  const K = BILL_KINDS[doc.kind] || {};
+  const why = el('input', { class: 'inp', placeholder: 'wrong amount · wrong customer · raised in error' });
+  const body = el('div', {}, [
+    el('p', { style: 'margin:0 0 var(--sp-3);line-height:1.65;color:var(--ink-2)', html:
+      `<b>${esc(K.title || doc.kind)} ${esc(billRef(doc))}</b>` +
+      (doc.stage ? ` · ${esc(String(doc.stage.pct))}% — ${esc(qMoney(doc.stage.gross, q))}` : '') +
+      `, issued ${esc(qDate(doc.date))}` + (doc.sentTo ? ` and emailed to ${esc(doc.sentTo)}` : '') + '.<br>' +
+      'It stops counting towards what has been invoiced, and the milestone it covered can be invoiced again. ' +
+      `<b>${esc(billRef(doc))} is not given back to the series</b> — a number that was issued is never reused, ` +
+      'or one number ends up on two documents.' }),
+    fld('Why', why, 'Written on the record and into the deal’s activity.')
+  ]);
+  if (doc.sentTo) body.appendChild(el('div', { class: 'alert', style: 'margin-top:var(--sp-3);border-color:var(--warning)' }, [
+    el('span', { class: 'ic', html: ico('warn', 16) }),
+    el('div', { style: 'flex:1;line-height:1.55', text:
+      'This one has already gone to ' + doc.sentTo + '. Voiding it here does not tell them — ' +
+      'send a replacement, or say it is cancelled, or they will pay against it.' })
+  ]));
+  modal('Void ' + (K.title || 'this document'), body, [
+    el('button', { class: 'btn', text: 'Cancel', onclick: closeAll }),
+    el('button', { class: 'btn primary', style: 'background:var(--critical)', html: ico('x', 14) + ' Void it',
+      onclick: () => {
+        const reason = why.value.trim();
+        closeAll();
+        const fresh = billSetVoid(q, 'docs', doc.key,
+          { at: new Date().toISOString(), by: myMail() || 'local',
+            byName: (AUTH.user && AUTH.user.name) || '', reason: reason });
+        if (fresh.dealId) logAct({ dealId: fresh.dealId, ownerId: fresh.ownerId, kind: 'note',
+          html: `${esc(K.title || doc.kind)} <b>${esc(billRef(doc))}</b> was <b>voided</b> on quote ` +
+            `${esc(fresh.ref)}` + (reason ? ` — ${esc(reason)}` : '') });
+        render();
+        toast('Voided · ' + billRef(doc) + ' stays used and is not reissued', 'ok');
+      } })
+  ]);
+}
+
+function billUnvoidDoc(q, doc) {
+  const K = BILL_KINDS[doc.kind] || {};
+  confirmDo('Put this document back',
+    `${K.title || doc.kind} ${billRef(doc)} counts again, with the same number and the same figures it was ` +
+    `issued with.` + (doc.void && doc.void.reason ? ` It was voided because: ${doc.void.reason}.` : ''),
+    'Put it back', () => {
+      const fresh = billSetVoid(q, 'docs', doc.key, null);
+      if (fresh.dealId) logAct({ dealId: fresh.dealId, ownerId: fresh.ownerId, kind: 'note',
+        html: `${esc(K.title || doc.kind)} <b>${esc(billRef(doc))}</b> was <b>restored</b> on quote ${esc(fresh.ref)}` });
+      render();
+      toast('Back', 'ok');
+    });
+}
+
+/* The line under a voided row, so nobody has to guess what happened. */
+function billVoidNote(r) {
+  if (!billVoided(r)) return null;
+  const v = r.void || {};
+  return el('div', { class: 'sub', style: 'color:var(--critical-ink)',
+    text: 'Voided ' + qDate(String(v.at || '').slice(0, 10)) +
+      (v.byName || v.by ? ' by ' + (v.byName || v.by) : '') +
+      (v.reason ? ' — ' + v.reason : '') });
+}
+/* ---------------------------------------------------- end voiding */
+
 function billCard(q) {
   const c = card('Billing documents', billHas(q, 'invoice')
     ? 'A tax invoice has been raised on this quote'
@@ -21111,45 +21288,67 @@ function billCard(q) {
           'for the tax invoice once it ships.' }));
 
   /* money in */
-  if (billPays(q).length) {
+  if (billPaysAll(q).length) {
     const paid = el('div', { style: 'margin-top:var(--sp-3)' });
+    const dead = billPaysAll(q).filter(billVoided).length;
     paid.appendChild(el('div', { class: 'sub', style: 'margin-bottom:6px',
       text: 'Received ' + qMoney(billPaid(q), q) + ' of ' + qMoney(q.total, q) +
-            (billDue(q) > 0 ? ' · ' + qMoney(billDue(q), q) + ' outstanding' : ' · paid in full') }));
-    billPays(q).slice().sort((a, b) => String(b.date || '').localeCompare(String(a.date || ''))).forEach(p => {
+            (billDue(q) > 0 ? ' · ' + qMoney(billDue(q), q) + ' outstanding' : ' · paid in full') +
+            (dead ? ' · ' + dead + ' voided' : '') }));
+    /* The voided ones are listed too, at the bottom. A record that
+       vanishes is how somebody ends up asking what happened to it. */
+    billPaysAll(q).slice().sort((a, b) => (billVoided(a) - billVoided(b)) ||
+      String(b.date || '').localeCompare(String(a.date || ''))).forEach(p => {
       const rec = billDocs(q).find(d => d.kind === 'receipt' && d.paymentKey === p.key);
-      paid.appendChild(el('div', { class: 'brow' }, [
+      const gone = billVoided(p);
+      paid.appendChild(el('div', { class: 'brow' + (gone ? ' bvoid' : '') }, [
         el('div', { style: 'flex:1;min-width:0' }, [
-          el('b', { text: qMoney(p.amount, q) }),
-          el('div', { class: 'sub', text: [qDate(p.date), p.method, p.reference].filter(Boolean).join(' · ') })
-        ]),
-        rec ? el('span', { class: 'tag good', text: 'Receipt ' + billRef(rec) }) : null,
-        el('button', { class: 'btn sm', html: ico('dl', 13) + ' ' + (rec ? 'Receipt' : 'Issue a receipt'),
-          onclick: () => billReceiptFor(q, p) })
+          el('b', { text: qMoney(p.amount, q), style: gone ? 'text-decoration:line-through' : '' }),
+          el('div', { class: 'sub', text: [qDate(p.date), p.method, p.reference].filter(Boolean).join(' · ') }),
+          billVoidNote(p)
+        ].filter(Boolean)),
+        !gone && rec ? el('span', { class: 'tag good', text: 'Receipt ' + billRef(rec) }) : null,
+        gone ? el('span', { class: 'tag bad', text: 'voided' }) : null,
+        !gone ? el('button', { class: 'btn sm', html: ico('dl', 13) + ' ' + (rec ? 'Receipt' : 'Issue a receipt'),
+          onclick: () => billReceiptFor(q, p) }) : null,
+        billCanProforma(q) ? el('button', { class: 'btn sm ghost',
+          style: gone ? '' : 'color:var(--critical-ink)',
+          html: ico(gone ? 'sync' : 'x', 13) + ' ' + (gone ? 'Put it back' : 'Void'),
+          onclick: () => gone ? billUnvoidPayment(q, p) : billVoidPayment(q, p) }) : null
       ].filter(Boolean)));
     });
     c.body.appendChild(paid);
   }
 
   /* what has been issued */
-  const docs = billDocs(q).slice().sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')));
+  const docs = billDocsAll(q).slice().sort((a, b) => (billVoided(a) - billVoided(b)) ||
+    String(b.at || '').localeCompare(String(a.at || '')));
   if (docs.length) {
     const list = el('div', { style: 'margin-top:var(--sp-3)' });
     docs.forEach(d => {
       const K = BILL_KINDS[d.kind] || {};
       list.appendChild(el('div', { class: 'brow' }, [
         el('div', { style: 'flex:1;min-width:0' }, [
-          el('b', { text: K.title + ' ' + billRef(d) +
-            (d.stage ? ' · ' + d.stage.pct + '% — ' + qMoney(d.stage.gross, q) : '') }),
+          el('b', { style: billVoided(d) ? 'text-decoration:line-through' : '',
+            text: K.title + ' ' + billRef(d) +
+              (d.stage ? ' · ' + d.stage.pct + '% — ' + qMoney(d.stage.gross, q) : '') }),
           el('div', { class: 'sub', text: [qDate(d.date), 'by ' + (d.byName || d.by || ''),
             d.stage && d.stage.when ? d.stage.when : null,
-            d.sentTo ? 'emailed to ' + d.sentTo : null].filter(Boolean).join(' · ') })
-        ]),
+            d.sentTo ? 'emailed to ' + d.sentTo : null].filter(Boolean).join(' · ') }),
+          billVoidNote(d)
+        ].filter(Boolean)),
+        billVoided(d) ? el('span', { class: 'tag bad', text: 'voided' }) : null,
+        /* A voided document can still be downloaded: somebody will ask
+           what was on the one that went out. */
         el('button', { class: 'btn sm', html: ico('dl', 13) + ' PDF', onclick: () => billDownload(q, d) }),
-        q.buyer.email ? el('button', { class: 'btn sm', html: ico('mail', 13) + ' Email',
+        !billVoided(d) && q.buyer.email ? el('button', { class: 'btn sm', html: ico('mail', 13) + ' Email',
           onclick: () => billEmail(q, d) }) : null,
-        q.dealId ? el('button', { class: 'btn sm', html: ico('link', 13) + ' Deal',
-          onclick: () => billAttach(q, d) }) : null
+        !billVoided(d) && q.dealId ? el('button', { class: 'btn sm', html: ico('link', 13) + ' Deal',
+          onclick: () => billAttach(q, d) }) : null,
+        (d.kind === 'invoice' ? billCanInvoice() : billCanProforma(q))
+          ? el('button', { class: 'btn sm ghost', style: billVoided(d) ? '' : 'color:var(--critical-ink)',
+              html: ico(billVoided(d) ? 'sync' : 'x', 13) + ' ' + (billVoided(d) ? 'Put it back' : 'Void'),
+              onclick: () => billVoided(d) ? billUnvoidDoc(q, d) : billVoidDoc(q, d) }) : null
       ].filter(Boolean)));
     });
     c.body.appendChild(list);
@@ -22127,6 +22326,27 @@ function dealMoney(d) {
     c.body.appendChild(el('p', { class: 'sub', style: 'margin:var(--sp-3) 0 0;line-height:1.55',
       text: 'Commission on a staged order is earned as each milestone is collected, so these dates are the ones ' +
             'the payout plan runs on. The rates themselves live in the Finance Suite — export below.' }));
+  }
+  if (billPaysAll(s.quote).length) {
+    const pays = el('div', { style: 'margin-top:var(--sp-4);padding-top:var(--sp-3);border-top:1px solid var(--line)' });
+    pays.appendChild(el('div', { style: 'font-weight:600;margin-bottom:var(--sp-2)', text: 'What has come in' }));
+    billPaysAll(s.quote).slice().sort((a, b) => (billVoided(a) - billVoided(b)) ||
+      String(b.date || '').localeCompare(String(a.date || ''))).forEach(p => {
+      const gone = billVoided(p);
+      pays.appendChild(el('div', { class: 'brow' + (gone ? ' bvoid' : '') }, [
+        el('div', { style: 'flex:1;min-width:0' }, [
+          el('b', { text: qMoney(p.amount, s.quote), style: gone ? 'text-decoration:line-through' : '' }),
+          el('div', { class: 'sub', text: [qDate(p.date), p.method, p.reference].filter(Boolean).join(' · ') }),
+          billVoidNote(p)
+        ].filter(Boolean)),
+        gone ? el('span', { class: 'tag bad', text: 'voided' }) : null,
+        billCanProforma(s.quote) ? el('button', { class: 'btn sm ghost',
+          style: gone ? '' : 'color:var(--critical-ink)',
+          html: ico(gone ? 'sync' : 'x', 13) + ' ' + (gone ? 'Put it back' : 'Void'),
+          onclick: () => gone ? billUnvoidPayment(s.quote, p) : billVoidPayment(s.quote, p) }) : null
+      ].filter(Boolean)));
+    });
+    c.body.appendChild(pays);
   }
   const acts = el('div', { class: 'qacts', style: 'margin-top:var(--sp-3)' });
   acts.appendChild(el('button', { class: 'btn', html: ico('check', 14) + ' Record a payment',
