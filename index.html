@@ -1,4 +1,4 @@
-<!--corev-build:1.99.0-->
+<!--corev-build:2.1.0-->
 <!DOCTYPE html>
 <html lang="en" data-theme="dark">
 <head>
@@ -1302,6 +1302,10 @@ a.mfact:hover b{text-decoration:underline}
 .quoterow .amt{font-variant-numeric:tabular-nums;font-weight:650;white-space:nowrap}
 .qhead{display:flex;gap:var(--sp-4);align-items:flex-start;flex-wrap:wrap}
 .qtotal{font-size:1.6rem;font-weight:650;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
+.card h3.foldhead{display:flex;align-items:center;gap:var(--sp-2);cursor:pointer;user-select:none}
+.card h3.foldhead:hover{color:var(--accent)}
+.card h3.foldhead .foldchev{display:inline-flex;color:var(--ink-3);transition:transform .15s ease;margin-left:auto}
+.card h3.foldhead .foldhint{font-size:var(--fs-xs);font-weight:500;color:var(--ink-3);text-transform:none;letter-spacing:0}
 .qacts{display:flex;gap:var(--sp-2);flex-wrap:wrap;align-items:center}
 .brow.bvoid{opacity:.62}
 .brow{display:flex;gap:var(--sp-2);align-items:center;flex-wrap:wrap;padding:8px 0;border-top:1px solid var(--line)}
@@ -2340,7 +2344,7 @@ body.infoprint nav.side,body.infoprint header.top,body.infoprint .infobar{displa
 
 /* Bump VERSION on every build. It shows on the sign-in card, in the sidebar
    and in Settings, so a rep on a stale cached copy is obvious at a glance. */
-const VERSION = '1.99.0';
+const VERSION = '2.1.0';
 const RELEASED = '2026-10-03';
 
 const CFG = {
@@ -4560,6 +4564,85 @@ const BILLING = [
   { id: 'annual',  label: 'Per year' }
 ];
 const billingLabel = id => (BILLING.find(b => b.id === id) || BILLING[0]).label;
+
+/* ================================================================
+   WHICH BUSINESS A DEAL IS
+
+   OxeAI is not a second kind of deal. It is a subscription sold
+   beside the machine, so a deal is often both — and a field on the
+   deal that makes you pick one would be wrong on exactly the deals
+   worth looking at, and would be forgotten on the rest.
+
+   So the line is a property of the PRODUCT, and a deal's split
+   falls out of what is actually on it. Tag OxeAI once in the
+   catalogue and every deal that carries it is counted, with nobody
+   to remind.
+
+   The deals that came over from HubSpot have no line items at all,
+   so they can carry a line by hand. That override is a stopgap for
+   old records, not the model: the moment a deal has line items,
+   they are what counts.
+   ================================================================ */
+const LINES = [
+  { id: 'oxefit', label: 'OxeFit',  hint: 'The machines — XS1, XP1, and what goes with them' },
+  { id: 'oxeai',  label: 'OxeAI',   hint: 'The AI subscription, sold on its own or beside a machine' },
+  { id: 'other',  label: 'Other',   hint: 'Anything that is neither' }
+];
+const lineLabel = id => (LINES.find(l => l.id === id) || {}).label || '—';
+/* A guess, so nobody has to tag fifty products by hand. It only fires on
+   a name or SKU that says so, and anything set by hand wins. */
+function guessLine(p) {
+  const s = ((p && p.sku) || '') + ' ' + ((p && p.name) || '') + ' ' + ((p && p.category) || '');
+  if (/oxe[\s_-]?ai|oxeai/i.test(s)) return 'oxeai';
+  if (/\bxs1\b|\bxp1\b|oxefit|oxe[\s_-]?lead|oxelead|xlead/i.test(s)) return 'oxefit';
+  return '';
+}
+const productLine = p => (p && LINES.some(l => l.id === p.line) ? p.line : guessLine(p));
+const lineWasGuessed = p => !!(p && !LINES.some(l => l.id === p.line) && guessLine(p));
+/* The line of one item on a deal: its product's, or the custom line's own. */
+function itemLine(it) {
+  if (!it) return '';
+  if (LINES.some(l => l.id === it.line)) return it.line;
+  const prod = it.productId ? live('products').find(p => p.id === it.productId) : null;
+  return productLine(prod || { name: it.name, sku: it.sku });
+}
+/* A deal's value split by line. Derived from the line items; a deal with
+   none falls back to the hand-set line, carrying its whole value. */
+function dealLines(d) {
+  const out = { oxefit: null, oxeai: null, other: null, from: 'items', ids: [] };
+  const blank = () => ({ once: 0, monthly: 0, annual: 0, mrr: 0, value: 0, overTerm: 0 });
+  const items = (d && d.items) || [];
+  const months = Number(d && d.contractMonths) > 0 ? Number(d.contractMonths) : 12;
+  if (!items.length) {
+    const manual = LINES.some(l => l.id === (d && d.line)) ? d.line : '';
+    out.from = manual ? 'set by hand' : 'not known';
+    if (manual) {
+      const b = blank(); b.once = b.value = Number(d.amount) || 0;
+      out[manual] = b; out.ids = [manual];
+    }
+    return out;
+  }
+  items.forEach(it => {
+    const id = itemLine(it) || 'other';
+    const b = out[id] || (out[id] = blank());
+    const n = lineNet(it);
+    if (it.billing === 'monthly') b.monthly += n;
+    else if (it.billing === 'annual') b.annual += n;
+    else b.once += n;
+  });
+  LINES.forEach(l => {
+    const b = out[l.id]; if (!b) return;
+    b.mrr = b.monthly + b.annual / 12;
+    /* The forecast counts the first year of a subscription, not the whole
+       term: three years of MRR is not this quarter's pipeline. */
+    b.value = b.once + b.mrr * Math.min(months, 12);
+    b.overTerm = b.once + b.mrr * months;
+    out.ids.push(l.id);
+  });
+  return out;
+}
+const dealHasLine = (d, id) => dealLines(d).ids.indexOf(id) >= 0;
+const dealLineNames = d => dealLines(d).ids.map(lineLabel).join(' + ') || '—';
 const activeProducts = () => live('products').filter(p => p.active !== false)
   .sort((a, b) => (a.category || '').localeCompare(b.category || '') || (a.name || '').localeCompare(b.name || ''));
 /* A line discount is an AMOUNT off, not a percentage.
@@ -4585,8 +4668,16 @@ function estimate(d) {
     else once += n;
   });
   const mrr = monthly + annual / 12;
-  return { items: items.length, once, monthly, annual, mrr, months,
-           recurringOverTerm: mrr * months, total: once + mrr * months };
+  /* The deal value counts one-time money in full and the first YEAR of
+     anything recurring — not the whole term. A three-year OxeAI
+     subscription is real revenue, but it is not pipeline closing this
+     quarter, and summing it next to a machine made the forecast
+     meaningless. The contract total is still carried, and shown. */
+  const firstYear = Math.min(months, 12);
+  return { items: items.length, once, monthly, annual, mrr, months, firstYear,
+           recurringOverTerm: mrr * months,
+           contractTotal: once + mrr * months,
+           total: once + mrr * firstYear };
 }
 const amountAuto = d => (d.amountMode || (d.items && d.items.length ? 'auto' : 'manual')) === 'auto';
 /* Keep the deal value in step with its estimate whenever it is on auto. */
@@ -5892,6 +5983,69 @@ function viewDashboard(root) {
   fitDashRows(grid);
   root.appendChild(grid);
 }
+/* ================================================================
+   A CARD THAT FOLDS
+
+   The deal's Overview grew a panel at a time until the thing somebody
+   opened the deal to read was three screens down. Qualify it is the
+   worst of them: a long form that matters on a handful of deals and is
+   scrolled past on all the others.
+
+   So it folds, and its subtitle — which already says how much of it is
+   filled in — is what you read when it is shut. Whether it is open is a
+   personal preference about one person's screen, not a company setting,
+   so it lives in this browser rather than in the shared folder where it
+   would fight with everybody else's.
+   ================================================================ */
+const FOLD_KEY = 'corev_folds';
+function foldState() {
+  try { return JSON.parse(localStorage.getItem(FOLD_KEY) || '{}') || {}; }
+  catch (e) { return {}; }
+}
+function foldSet(key, open) {
+  try { const f = foldState(); f[key] = !!open; localStorage.setItem(FOLD_KEY, JSON.stringify(f)); }
+  catch (e) { /* a browser that will not keep it still folds, just not next time */ }
+}
+const foldOpen = (key, byDefault) => {
+  const f = foldState();
+  return key in f ? !!f[key] : !!byDefault;
+};
+/* Applied after a card is built, so nothing inside it has to know. */
+function cardFold(c, key, opt) {
+  const o = opt || {};
+  let open = foldOpen(key, o.open);
+  const h3 = c.node.querySelector('h3');
+  const sub = c.node.querySelector('p.sub');
+  const chev = el('span', { class: 'foldchev', html: ico('right', 15) });
+  const hint = el('span', { class: 'foldhint' });
+  if (h3) {
+    h3.classList.add('foldhead');
+    h3.setAttribute('role', 'button');
+    h3.setAttribute('tabindex', '0');
+    h3.appendChild(hint);
+    h3.appendChild(chev);
+  }
+  const paint = () => {
+    c.body.style.display = open ? '' : 'none';
+    if (sub) sub.style.display = open ? '' : '';      /* the summary stays either way */
+    chev.style.transform = open ? 'rotate(90deg)' : '';
+    hint.textContent = open ? '' : (o.shut || 'open it');
+    if (h3) h3.setAttribute('aria-expanded', open ? 'true' : 'false');
+    /* The head row is the card's own actions; they belong with the body. */
+    const acts = c.node.querySelector('.cardacts');
+    if (acts) acts.style.display = open ? '' : 'none';
+  };
+  const toggle = () => { open = !open; foldSet(key, open); paint(); };
+  if (h3) {
+    h3.addEventListener('click', toggle);
+    h3.addEventListener('keydown', e => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); }
+    });
+  }
+  paint();
+  return c;
+}
+
 function card(title, sub) {
   const node = el('div', { class: 'card' });
   node.appendChild(el('h3', { text: title }));
@@ -7058,6 +7212,14 @@ function dealTableRows(scope) {
   if (VIEW.riskList) rows = rows.filter(d => VIEW.riskList.ids.includes(d.id));
   if (tf.stage)  rows = rows.filter(d => d.stageId === tf.stage);
   if (tf.type)   rows = rows.filter(d => (d.dealType || '') === tf.type);
+  /* mixed = carries both businesses; none = nothing to go on, which is how
+     the migrated deals read until somebody puts line items or a line on them. */
+  if (tf.line) rows = rows.filter(d => {
+    const ids = dealLines(d).ids;
+    if (tf.line === 'mixed') return ids.length > 1;
+    if (tf.line === 'none')  return !ids.length;
+    return ids.indexOf(tf.line) >= 0;
+  });
   return rows;
 }
 function dealTable(root, scope) {
@@ -7087,6 +7249,10 @@ function dealTable(root, scope) {
       v => { VIEW.dealPriority = v; VIEW.page.deals = 0; render(); }, 140),
     types.length ? selectFilter('Type', tf.type || '', [['','All types']].concat(types.map(t => [t, t])),
       v => { tf.type = v || null; VIEW.page.deals = 0; render(); }) : null,
+    selectFilter('Line', tf.line || '',
+      [['', 'OxeFit + OxeAI']].concat(LINES.map(l => [l.id, l.label]))
+        .concat([['mixed', 'Both on one deal'], ['none', 'Nothing to go on']]),
+      v => { tf.line = v || null; VIEW.page.deals = 0; render(); }, 165),
     el('div', { style: 'flex:1' }),
     el('span', { class: 'mono', style: 'font-size:var(--fs-sm);color:var(--ink-3)',
       text: `${CFG.currency} ${money(sum(rows, d => d.amount))} total · ${CFG.currency} ${money(sum(rows.filter(isOpen), weighted))} weighted` })
@@ -7154,7 +7320,10 @@ function exportDeals(rows) {
     { h: 'Owner', f: d => ownerName(d.ownerId) }, { h: 'Value ' + CFG.currency, f: d => d.amount || '' },
     { h: 'Weighted', f: d => isOpen(d) ? Math.round(weighted(d)) : '' },
     { h: 'Close date', f: d => d.closeDate || '' }, { h: 'Created', f: d => d.createdAt || '' },
-    { h: 'Type', f: d => d.dealType || '' }, { h: 'Priority', f: d => d.priority || '' },
+    { h: 'Type', f: d => d.dealType || '' },
+    { h: 'Line', f: d => dealLines(d).ids.map(lineLabel).join(' + ') },
+    { h: 'OxeAI MRR', f: d => { const b = dealLines(d).oxeai; return b && b.mrr ? Math.round(b.mrr) : ''; } },
+    { h: 'Priority', f: d => d.priority || '' },
     { h: 'Next step', f: d => d.nextStep || '' }, { h: 'Loss reason', f: d => d.lossReason || '' },
     { h: 'Contacts', f: d => (d.contactIds || []).map(i => (getCt(i) || {}).fullName).filter(Boolean).join('; ') }
   ]), 'text/csv');
@@ -7942,6 +8111,28 @@ function dealDetailsCard(d) {
   typ.appendChild(el('option', { value: '', text: '—' }));
   dealTypes().forEach(t => typ.appendChild(el('option', { value: t, text: t, selected: d.dealType === t || null })));
   grid.appendChild(efield('Deal type', typ));
+
+  /* The business line. On a deal with line items this is read-only, because
+     the items are the truth and a field that could disagree with them is a
+     field that will. On the deals that came over from HubSpot with no items,
+     it is the only thing there is, so it can be set by hand. */
+  const dlNow = dealLines(d);
+  if (dlNow.from === 'items') {
+    grid.appendChild(efield('Business line', el('div', { class: 'inp',
+      style: 'display:flex;align-items:center;gap:var(--sp-2);background:transparent' }, [
+      el('span', { text: dlNow.ids.map(lineLabel).join(' + ') }),
+      el('span', { class: 'cellsub', text: 'from the line items' })
+    ]), null, 'Counted from the products on this deal. Change it by changing the estimate.'));
+  } else {
+    const ln = el('select', { class: 'inp',
+      onchange: e => save('line', e.target.value || null, 'Business line') });
+    ln.appendChild(el('option', { value: '', text: '— not known' }));
+    LINES.forEach(l => ln.appendChild(el('option', { value: l.id, text: l.label,
+      selected: d.line === l.id || null })));
+    grid.appendChild(efield('Business line', ln,  null,
+      'This deal has no line items, so there is nothing to work it out from. ' +
+      'Set it here, or build the estimate and it follows that instead.'));
+  }
 
   const pri = el('select', { class: 'inp',
     onchange: e => save('priority', e.target.value || null, 'Priority') });
@@ -9232,6 +9423,7 @@ function productManager() {
         { h: 'Category', f: p => p.category || '' },
         { h: 'List price', f: p => p.listPrice == null ? '' : p.listPrice },
         { h: 'Billing', f: p => p.billing || 'once' },
+        { h: 'Line', f: p => lineLabel(productLine(p)) },
         { h: 'Active', f: p => p.active === false ? 'no' : 'yes' },
         { h: 'Notes', f: p => p.notes || '' }
       ]), 'text/csv'); toast('CSV exported', 'ok'); } }));
@@ -9253,6 +9445,12 @@ function productManager() {
         { h: 'Product', v: p => p.name, r: p =>
             `<div class="cellmain">${esc(p.name)}</div>${p.notes ? `<div class="cellsub">${esc(p.notes)}</div>` : ''}` },
         { h: 'Category', v: p => p.category || '', r: p => p.category ? `<span class="tag">${esc(p.category)}</span>` : '<span class="cellsub">—</span>' },
+        { h: 'Line', v: p => lineLabel(productLine(p)), r: p => {
+            const id = productLine(p);
+            if (!id) return '<span class="cellsub">not set</span>';
+            return `<span class="tag ${id === 'oxeai' ? 'ok' : ''}">${esc(lineLabel(id))}</span>` +
+              (lineWasGuessed(p) ? '<span class="cellsub" style="margin-left:6px">from its name</span>' : '');
+          } },
         { h: `List price`, num: true, v: p => p.listPrice || 0,
           r: p => p.listPrice ? `<span class="mono">${money(p.listPrice)}</span>` : '<span class="tag warn">not set</span>' },
         { h: 'Billing', v: p => p.billing || 'once', r: p => `<span class="tag">${esc(billingLabel(p.billing))}</span>` },
@@ -9287,6 +9485,14 @@ function editProduct(p, after) {
     selected: quoteKind(p) === v || null })));
   const bill = el('select', { class: 'inp' });
   BILLING.forEach(b => bill.appendChild(el('option', { value: b.id, text: b.label, selected: (p.billing || 'once') === b.id || null })));
+  /* Which business this product belongs to. Blank follows the guess from
+     its name and SKU, which is right for anything named XS1, XP1 or OxeAI. */
+  const lineSel = el('select', { class: 'inp' });
+  const guessed = guessLine(p);
+  lineSel.appendChild(el('option', { value: '',
+    text: guessed ? `Follows the name (${lineLabel(guessed)})` : 'Not set',
+    selected: !LINES.some(l => l.id === p.line) || null }));
+  LINES.forEach(l => lineSel.appendChild(el('option', { value: l.id, text: l.label, selected: p.line === l.id || null })));
   const act = el('select', { class: 'inp' });
   [['1','Active'],['0','Inactive']].forEach(([v, l]) =>
     act.appendChild(el('option', { value: v, text: l, selected: String(p.active === false ? 0 : 1) === v || null })));
@@ -9310,6 +9516,10 @@ function editProduct(p, after) {
     fld('Kind', kind, 'How it is grouped in the quote picker: a machine, something that is not stock ' +
       '(a membership or a licence), work, or freight.'),
     fld('Terms type', f.termsType, 'Which purchase terms it carries on a quote. Blank follows the category.') ]));
+  body.appendChild(el('div', { class: 'field-row' }, [
+    fld('Business line', lineSel, 'Which business this belongs to — OxeFit or OxeAI. It is what the ' +
+      'deal filter and the split on a deal are counted from, so tag the OxeAI tiers here once.'),
+    el('div') ]));
   body.appendChild(el('div', { class: 'field-row' }, [ fld('Status', act), fld('Note', f.notes) ]));
   modal(isNew ? 'New product' : 'Edit product', body, [
     isNew ? null : el('button', { class: 'btn danger', html: ico('trash',14) + ' Delete',
@@ -9328,6 +9538,7 @@ function editProduct(p, after) {
       p.category = f.category.value.trim() || null;
       p.listPrice = f.listPrice.value === '' ? null : Number(f.listPrice.value);
       p.billing = bill.value; p.active = act.value === '1';
+      p.line = LINES.some(l => l.id === lineSel.value) ? lineSel.value : null;
       p.kind = kind.value; p.termsType = f.termsType.value.trim() || null;
       p.notes = f.notes.value.trim() || null; p.currency = CFG.currency;
       upsert('products', p);
@@ -9339,19 +9550,19 @@ function editProduct(p, after) {
    deliberately blank — I am not going to invent your price list. */
 function starterCatalogue() {
   const seed = [
-    ['XS1-PEAK',      'XS1 PEAK',            'Hardware',     'once'],
-    ['XS1-PEAKPLUS',  'XS1 PEAK PLUS',       'Hardware',     'once'],
-    ['XS1-FLOWPLUS',  'XS1 FLOW PLUS',       'Hardware',     'once'],
-    ['XP1-APEX',      'XP1 APEX',            'Hardware',     'once'],
-    ['OXEAI-BASIC',   'OxeAI Basic',         'Subscription', 'monthly'],
-    ['OXEAI-PREM',    'OxeAI Premium',       'Subscription', 'monthly'],
-    ['INSTALL',       'Delivery & installation', 'Installation', 'once'],
-    ['TRAINING',      'Onboarding & training',   'Service',      'once']
+    ['XS1-PEAK',      'XS1 PEAK',            'Hardware',     'once',    'oxefit'],
+    ['XS1-PEAKPLUS',  'XS1 PEAK PLUS',       'Hardware',     'once',    'oxefit'],
+    ['XS1-FLOWPLUS',  'XS1 FLOW PLUS',       'Hardware',     'once',    'oxefit'],
+    ['XP1-APEX',      'XP1 APEX',            'Hardware',     'once',    'oxefit'],
+    ['OXEAI-BASIC',   'OxeAI Basic',         'Subscription', 'monthly', 'oxeai'],
+    ['OXEAI-PREM',    'OxeAI Premium',       'Subscription', 'monthly', 'oxeai'],
+    ['INSTALL',       'Delivery & installation', 'Installation', 'once', 'oxefit'],
+    ['TRAINING',      'Onboarding & training',   'Service',      'once', 'oxefit']
   ];
   let n = 0;
-  batch(() => seed.forEach(([sku, name, category, billing]) => {
+  batch(() => seed.forEach(([sku, name, category, billing, line]) => {
     if (live('products').some(p => p.sku === sku)) return;
-    upsert('products', { sku, name, category, billing, listPrice: null, active: true, currency: CFG.currency });
+    upsert('products', { sku, name, category, billing, line, listPrice: null, active: true, currency: CFG.currency });
     n++;
   }));
   toast(`${n} products added — set their prices in the catalogue`, 'ok');
@@ -9387,6 +9598,13 @@ function importProductsCSV(after) {
               category: pick(r, hdr, ['category','type','group']) || (p && p.category) || null,
               listPrice: priceRaw == null ? (p ? p.listPrice : null) : Number(String(priceRaw).replace(/[^0-9.\-]/g, '')) || null,
               billing, active: !/^(no|false|0|inactive)$/.test(activeRaw),
+              line: (() => {
+                const raw = (pick(r, hdr, ['line','business line','business']) || '').toLowerCase();
+                if (/oxe\s*ai|oxeai/.test(raw)) return 'oxeai';
+                if (/oxe\s*fit|oxefit|hardware|machine/.test(raw)) return 'oxefit';
+                if (/other/.test(raw)) return 'other';
+                return (p && p.line) || null;
+              })(),
               notes: pick(r, hdr, ['notes','note','comment']) || (p && p.notes) || null,
               currency: CFG.currency
             };
@@ -9480,9 +9698,38 @@ function dealProducts(d) {
   const est = el('div', { class: 'est' });
   est.appendChild(el('div', { class: 'b', html: `<em>One-time</em><b>${CFG.currency} ${money(e.once, { dash: false })}</b>` }));
   est.appendChild(el('div', { class: 'b', html: `<em>Recurring / month</em><b>${CFG.currency} ${money(e.mrr, { dash: false })}</b>` }));
-  est.appendChild(el('div', { class: 'b', html: `<em>Over ${e.months} months</em><b>${CFG.currency} ${money(e.recurringOverTerm, { dash: false })}</b>` }));
-  est.appendChild(el('div', { class: 'b total', html: `<em>Contract value</em><b>${CFG.currency} ${money(e.total, { dash: false })}</b>` }));
+  est.appendChild(el('div', { class: 'b', html: `<em>Over ${e.months} months</em><b>${CFG.currency} ${money(e.contractTotal, { dash: false })}</b>` }));
+  est.appendChild(el('div', { class: 'b total', html: `<em>Deal value</em><b>${CFG.currency} ${money(e.total, { dash: false })}</b>` }));
   w.appendChild(est);
+  /* Say which number the pipeline is counting, because they differ the moment
+     a subscription runs past a year and the difference is somebody's commission. */
+  if (e.mrr > 0) w.appendChild(el('p', { class: 'sub', style: 'margin:var(--sp-2) 0 0;line-height:1.55',
+    text: e.months > 12
+      ? `The deal value counts the one-time items in full and the first 12 months of the subscription — ` +
+        `${CFG.currency} ${money(e.mrr * 12, { dash: false })} of it. The remaining ` +
+        `${e.months - 12} months (${CFG.currency} ${money(e.mrr * (e.months - 12), { dash: false })}) ` +
+        `are real revenue but are not counted as pipeline closing now.`
+      : `The deal value counts the one-time items in full and the ${e.months} months of the subscription.` }));
+
+  /* ---- what business this is ---- */
+  const dl = dealLines(d);
+  if (dl.ids.length) {
+    const split = el('div', { class: 'card', style: 'margin-top:var(--sp-3);padding:var(--sp-3)' });
+    split.appendChild(el('div', { style: 'font-weight:600;margin-bottom:var(--sp-2)',
+      text: dl.ids.length > 1 ? 'This deal is both businesses' : 'Business line' }));
+    const sg = el('div', { class: 'est' });
+    dl.ids.forEach(id => {
+      const b = dl[id];
+      sg.appendChild(el('div', { class: 'b', html:
+        `<em>${esc(lineLabel(id))}</em><b>${CFG.currency} ${money(b.value, { dash: false })}</b>` +
+        (b.mrr > 0 ? `<span class="cellsub" style="display:block;margin-top:2px">${
+          CFG.currency} ${money(b.mrr, { dash: false })} / month</span>` : '') }));
+    });
+    split.appendChild(sg);
+    split.appendChild(el('p', { class: 'sub', style: 'margin:var(--sp-2) 0 0',
+      text: 'Counted from the line items above, through each product\u2019s business line in the catalogue.' }));
+    w.appendChild(split);
+  }
 
   const ctl = el('div', { class: 'card', style: 'margin-top:var(--sp-3)' });
   const grid = el('div', { class: 'efields' });
@@ -23027,6 +23274,8 @@ function dealSelBar(rows) {
     html: ico('user',13) + ' Change owner', onclick: () => dealBulkOwnerAsk() }));
   bar.appendChild(el('button', { class: 'btn sm', 'data-needs-sel': '1', disabled: n ? null : true,
     html: ico('cal',13) + ' Close date', onclick: () => dealBulkCloseAsk() }));
+  bar.appendChild(el('button', { class: 'btn sm', 'data-needs-sel': '1', disabled: n ? null : true,
+    html: ico('list',13) + ' Set the line', onclick: () => dealBulkLineAsk() }));
   if (canExportBook()) bar.appendChild(el('button', { class: 'btn sm', 'data-needs-sel': '1', disabled: n ? null : true,
     html: ico('dl',13) + ' Export', onclick: () => {
       const picked = dealSelRows();
@@ -23253,6 +23502,46 @@ function dealBulkOwner(ids, ownerId, opt) {
   DEAL_SEL = new Set();
   render();
   return n;
+}
+
+/* ---------------------------------------- which business a batch is
+
+   For the deals that came over from HubSpot: there are hundreds of them
+   with no line items, so setting the line one at a time is not a plan.
+   Filter the list to "Nothing to go on", select all shown, set it once.
+
+   Deals that DO have line items are skipped rather than overwritten —
+   their items already answer the question, and this would only create a
+   field that disagrees with them. */
+function dealBulkLineAsk() {
+  const picked = dealSelRows();
+  if (!picked.length) return toast('Nothing selected', 'err');
+  const priced = picked.filter(d => (d.items || []).length);
+  const plain = picked.filter(d => !(d.items || []).length);
+  const sel = el('select', { class: 'inp' });
+  sel.appendChild(el('option', { value: '', text: '— clear it' }));
+  LINES.forEach(l => sel.appendChild(el('option', { value: l.id, text: l.label })));
+  const body = el('div');
+  body.appendChild(el('p', { class: 'sub', style: 'margin:0 0 var(--sp-3);line-height:1.55', html:
+    `<b>${plain.length}</b> of the ${picked.length} selected have no line items, so this is what they will be counted as.` +
+    (priced.length ? ` The other <b>${priced.length}</b> already carry products — those are left alone, because their line items ` +
+      `already say which business they are.` : '') }));
+  body.appendChild(fld('Count them as', sel));
+  modal('Set the business line', body, [
+    el('button', { class: 'btn', text: 'Cancel', onclick: closeAll }),
+    el('button', { class: 'btn primary', text: 'Set it', onclick: () => {
+      const v = LINES.some(l => l.id === sel.value) ? sel.value : null;
+      let n = 0;
+      batch(() => plain.forEach(d => {
+        const dd = getDl(d.id); if (!dd || !canMoveDeal(dd)) return;
+        if ((dd.line || null) === v) return;
+        dd.line = v; upsert('deals', dd); n++;
+      }));
+      DEAL_SEL = new Set();
+      closeAll(); render();
+      toast(n ? `${n} deal${n === 1 ? '' : 's'} set to ${v ? lineLabel(v) : 'not known'}` : 'No change', n ? 'ok' : '');
+    } })
+  ], true);
 }
 
 /* --------------------------------------------------- the close date */
@@ -27307,6 +27596,10 @@ function qualCard(d) {
   cw.appendChild(fld('Actions required to progress', act));
   c.body.appendChild(cw);
 
+  /* Shut by default: it is a long form that matters on a handful of deals
+     and is scrolled past on the rest. Its subtitle says how far through it
+     is, which is what you want to see without opening it. */
+  cardFold(c, 'qual', { open: false, shut: 'open to qualify' });
   return c.node;
 }
 
